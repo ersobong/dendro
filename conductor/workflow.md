@@ -15,7 +15,8 @@ This project follows **Conductor Spec-Driven Development (SDD)**. All product re
    - Verify all packages and changes locally with `go test -race ./...` and `go vet ./...`.
 4. **Pull-Request-First Git Workflow**:
    - Follow the global rule: never push directly to `main`/`master` on remote repositories. Use descriptive feature branches (`feat/<slug>` or `fix/<slug>`) and open Pull Requests via `gh pr create`.
-    - All commit messages and Pull Request descriptions must be written for a technical manager audience (explaining business/engineering context, key deliverables, configuration/security hygiene, and verification results clearly without terse developer shorthand).
+   - All commit messages and Pull Request descriptions must be written for a technical manager audience (explaining business/engineering context, key deliverables, configuration/security hygiene, and verification results clearly without terse developer shorthand).
+   - **Orchestrator Authorship**: The orchestrator agent must author all commit messages and Pull Request descriptions directly, even when `desktop_worker` executes the underlying `git commit` or `gh pr create` commands.
 
 ---
 
