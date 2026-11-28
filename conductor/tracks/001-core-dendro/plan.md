@@ -20,11 +20,11 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 - [x] Implement `internal/parser/timestamp.go`:
   - Auto-detection across RFC 3339 / ISO-8601 variants (with `T` or space, `.` or `,` fractional seconds, `Z` or `±HH:MM` or timezone-less), RFC 3164 BSD syslog (`Mmm dd hh:mm:ss` with reference year inference), Apache CLF, slash dates, and Unix epochs (s, ms, us, ns).
   - Per-file `TimestampDetector` that caches the last matched layout for `O(1)` fast-path parsing.
-- [ ] Implement `internal/parser/record.go` & format parsers:
+- [x] Implement `internal/parser/record.go` & format parsers:
   - Unified `ParsedRecord` struct (`Format`, `Timestamp`, `TimestampLayout`, `RawTimestamp`, `Severity`, `Host`, `Service`, `PID`, `Message`, `Fields map[string]any`).
   - `jsonl.go`: JSON/JSONL parser with canonical synonym mapping (`ts`/`@timestamp`, `level`/`severity`, `msg`/`message`, etc.), nested dot-flattening, and dynamic field extraction.
   - `syslog.go`: RFC 5424 parser (PRI facility/severity decoding, structured data `[id k="v"]`), RFC 3164 parser (`Mmm dd hh:mm:ss host app[pid]: msg`), and generic timestamped text + logfmt (`key=value`) extractor.
-- [ ] Write comprehensive table-driven unit tests in `internal/parser/parser_test.go` covering all log formats, timestamp layouts, severity normalizations, and edge cases (long lines, multiline continuations, malformed lines).
+- [x] Write comprehensive table-driven unit tests in `internal/parser/parser_test.go` covering all log formats, timestamp layouts, severity normalizations, and edge cases (long lines, multiline continuations, malformed lines).
 - **Verification**: `go test ./internal/parser/... -v`
 
 ---

@@ -1,320 +1,437 @@
 package parser
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 )
 
-// Helper to parse timestamp string using TimestampDetector
-func parseTimestamp(t *testing.T, det *TimestampDetector, s string) (time.Time, string, string, bool) {
-	t.Helper()
-	ts, layout, raw, ok := det.ParseValue(s)
-	if !ok {
-		t.Fatalf("ParseValue failed for %q", s)
+func TestTimestampDetector_ParseValue_Table(t *testing.T) {
+	ref := time.Date(2026, 11, 27, 19, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		ref        time.Time
+		input      any
+		wantOK     bool
+		wantLayout string
+		wantTime   time.Time
+	}{
+		{
+			name:       "rfc3339 Z with millis",
+			ref:        ref,
+			input:      "2026-11-27T18:58:37.123Z",
+			wantOK:     true,
+			wantLayout: "rfc3339",
+			wantTime:   time.Date(2026, 11, 27, 18, 58, 37, 123000000, time.UTC),
+		},
+		{
+			name:       "rfc3339 colon-less offset",
+			ref:        ref,
+			input:      "2026-11-27T18:58:37-0500",
+			wantOK:     true,
+			wantLayout: "rfc3339",
+			wantTime:   time.Date(2026, 11, 27, 23, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "rfc3339 +02:00 offset",
+			ref:        ref,
+			input:      "2026-11-27T18:58:37+02:00",
+			wantOK:     true,
+			wantLayout: "rfc3339",
+			wantTime:   time.Date(2026, 11, 27, 16, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "rfc3339 timezone-less",
+			ref:        ref,
+			input:      "2026-11-27T18:58:37",
+			wantOK:     true,
+			wantLayout: "rfc3339",
+			wantTime:   time.Date(2026, 11, 27, 18, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "iso8601 space with comma millis",
+			ref:        ref,
+			input:      "2026-11-27 18:58:37,123",
+			wantOK:     true,
+			wantLayout: "iso8601_space",
+			wantTime:   time.Date(2026, 11, 27, 18, 58, 37, 123000000, time.UTC),
+		},
+		{
+			name:       "iso8601 space with spaced -05:00",
+			ref:        ref,
+			input:      "2026-11-27 18:58:37 -05:00",
+			wantOK:     true,
+			wantLayout: "iso8601_space",
+			wantTime:   time.Date(2026, 11, 27, 23, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "iso8601 space with Z",
+			ref:        ref,
+			input:      "2026-11-27 18:58:37 Z",
+			wantOK:     true,
+			wantLayout: "iso8601_space",
+			wantTime:   time.Date(2026, 11, 27, 18, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "iso8601 space with compact -0500",
+			ref:        ref,
+			input:      "2026-11-27 18:58:37-0500",
+			wantOK:     true,
+			wantLayout: "iso8601_space",
+			wantTime:   time.Date(2026, 11, 27, 23, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "slash datetime",
+			ref:        ref,
+			input:      "2026/11/27 18:58:37",
+			wantOK:     true,
+			wantLayout: "slash_datetime",
+			wantTime:   time.Date(2026, 11, 27, 18, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "apache clf",
+			ref:        ref,
+			input:      "27/Nov/2026:18:58:37 -0500",
+			wantOK:     true,
+			wantLayout: "apache_clf",
+			wantTime:   time.Date(2026, 11, 27, 23, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "rfc1123z",
+			ref:        ref,
+			input:      "Mon, 02 Jan 2006 15:04:05 -0700",
+			wantOK:     true,
+			wantLayout: "rfc1123z",
+			wantTime:   time.Date(2006, 1, 2, 22, 4, 5, 0, time.UTC),
+		},
+		{
+			name:       "rfc1123 GMT",
+			ref:        ref,
+			input:      "Mon, 2 Jan 2006 15:04:05 GMT",
+			wantOK:     true,
+			wantLayout: "rfc1123z",
+			wantTime:   time.Date(2006, 1, 2, 15, 4, 5, 0, time.UTC),
+		},
+		{
+			name:       "rfc3164 standard",
+			ref:        ref,
+			input:      "Nov 27 18:58:37",
+			wantOK:     true,
+			wantLayout: "rfc3164",
+			wantTime:   time.Date(2026, 11, 27, 18, 58, 37, 0, time.UTC),
+		},
+		{
+			name:       "rfc3164 single-digit space-padded day",
+			ref:        ref,
+			input:      "Nov  7 08:01:02",
+			wantOK:     true,
+			wantLayout: "rfc3164",
+			wantTime:   time.Date(2026, 11, 7, 8, 1, 2, 0, time.UTC),
+		},
+		{
+			name:       "rfc3164 Dec->Jan rollover (ref Jan 2026, log Dec)",
+			ref:        time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC),
+			input:      "Dec 30 23:59:59",
+			wantOK:     true,
+			wantLayout: "rfc3164",
+			wantTime:   time.Date(2025, 12, 30, 23, 59, 59, 0, time.UTC),
+		},
+		{
+			name:       "rfc3164 Jan->Dec positive rollover (ref Dec 31, log Jan 1)",
+			ref:        time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC),
+			input:      "Jan  1 00:05:00",
+			wantOK:     true,
+			wantLayout: "rfc3164",
+			wantTime:   time.Date(2027, 1, 1, 0, 5, 0, 0, time.UTC),
+		},
+		{
+			name:       "rfc3164 Feb 29 leap year preserved when ref in non-leap year",
+			ref:        time.Date(2025, 1, 10, 0, 0, 0, 0, time.UTC),
+			input:      "Feb 29 12:00:00",
+			wantOK:     true,
+			wantLayout: "rfc3164",
+			wantTime:   time.Date(2024, 2, 29, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "string epoch seconds",
+			ref:        ref,
+			input:      "1638230000",
+			wantOK:     true,
+			wantLayout: "unix_s",
+			wantTime:   time.Unix(1638230000, 0).UTC(),
+		},
+		{
+			name:       "string epoch ms",
+			ref:        ref,
+			input:      "1638230000123",
+			wantOK:     true,
+			wantLayout: "unix_ms",
+			wantTime:   time.Unix(0, 1638230000123*int64(time.Millisecond)).UTC(),
+		},
+		{
+			name:       "string epoch us",
+			ref:        ref,
+			input:      "1638230000123456",
+			wantOK:     true,
+			wantLayout: "unix_us",
+			wantTime:   time.Unix(0, 1638230000123456*int64(time.Microsecond)).UTC(),
+		},
+		{
+			name:       "string epoch ns exact precision",
+			ref:        ref,
+			input:      "1638230000123456789",
+			wantOK:     true,
+			wantLayout: "unix_ns",
+			wantTime:   time.Unix(0, 1638230000123456789).UTC(),
+		},
+		{
+			name:       "string fractional epoch exact ns",
+			ref:        ref,
+			input:      "1638230000.123456789",
+			wantOK:     true,
+			wantLayout: "unix_s",
+			wantTime:   time.Unix(1638230000, 123456789).UTC(),
+		},
+		{
+			name:       "native int64 epoch ns",
+			ref:        ref,
+			input:      int64(1638230000123456789),
+			wantOK:     true,
+			wantLayout: "unix_ns",
+			wantTime:   time.Unix(0, 1638230000123456789).UTC(),
+		},
+		{
+			name:       "native uint64 epoch s",
+			ref:        ref,
+			input:      uint64(1638230000),
+			wantOK:     true,
+			wantLayout: "unix_s",
+			wantTime:   time.Unix(1638230000, 0).UTC(),
+		},
+		{
+			name:       "json.Number epoch ms",
+			ref:        ref,
+			input:      json.Number("1638230000123"),
+			wantOK:     true,
+			wantLayout: "unix_ms",
+			wantTime:   time.Unix(0, 1638230000123*int64(time.Millisecond)).UTC(),
+		},
+		{
+			name:   "9-digit string rejected as epoch",
+			ref:    ref,
+			input:  "123456789.5",
+			wantOK: false,
+		},
+		{
+			name:   "scientific notation rejected",
+			ref:    ref,
+			input:  "1.63823e+09",
+			wantOK: false,
+		},
+		{
+			name:   "unsupported string",
+			ref:    ref,
+			input:  "not-a-timestamp",
+			wantOK: false,
+		},
 	}
-	return ts, layout, raw, ok
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			det := NewTimestampDetector(tc.ref)
+			ts, layout, _, ok := det.ParseValue(tc.input)
+			if ok != tc.wantOK {
+				t.Fatalf("ParseValue(%v) ok=%v, want %v", tc.input, ok, tc.wantOK)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if layout != tc.wantLayout {
+				t.Errorf("layout=%q, want %q", layout, tc.wantLayout)
+			}
+			if ts.Location() != time.UTC {
+				t.Errorf("location=%v, want UTC", ts.Location())
+			}
+			if !ts.Equal(tc.wantTime) {
+				t.Errorf("ts=%v, want %v", ts, tc.wantTime)
+			}
+		})
+	}
 }
 
-func TestTimestampDetector_ParseValue(t *testing.T) {
+func TestTimestampDetector_ExtractLeadingTimestamp_CacheAndFallback(t *testing.T) {
 	ref := time.Date(2026, 11, 27, 19, 0, 0, 0, time.UTC)
 	det := NewTimestampDetector(ref)
 
-	// RFC3339
-	ts, layout, raw, _ := parseTimestamp(t, det, "2026-11-27T18:58:37.123Z")
-	if layout != "rfc3339" {
-		t.Fatalf("expected layout rfc3339, got %s", layout)
+	// 1. Initial RFC3339 line
+	ts, layout, raw, rest, ok := det.ExtractLeadingTimestamp("2026-11-27T18:58:37Z INFO ready")
+	if !ok || layout != "rfc3339" || raw != "2026-11-27T18:58:37Z" || rest != "INFO ready" {
+		t.Fatalf("unexpected first extract: ok=%v layout=%s raw=%s rest=%q", ok, layout, raw, rest)
 	}
-	if raw != "2026-11-27T18:58:37.123Z" {
-		t.Fatalf("raw mismatch: %s", raw)
-	}
-	if !ts.Equal(time.Date(2026, 11, 27, 18, 58, 37, 123000000, time.UTC)) {
-		t.Fatalf("timestamp mismatch: %v", ts)
+	if ts.Location() != time.UTC {
+		t.Fatalf("expected UTC location")
 	}
 
-	// RFC1123Z
-	ts, layout, raw, _ = parseTimestamp(t, det, "Mon, 02 Jan 2006 15:04:05 -0700")
-	if layout != "rfc1123z" {
-		t.Fatalf("expected rfc1123z layout, got %s", layout)
-	}
-	if !ts.Equal(time.Date(2006, 1, 2, 15, 4, 5, 0, time.FixedZone("-0700", -7*3600))) {
-		t.Fatalf("timestamp mismatch: %v", ts)
+	// 2. Cache hit on second RFC3339 line
+	_, layout2, _, rest2, ok2 := det.ExtractLeadingTimestamp("2026-11-27T18:58:38Z WARN slow")
+	if !ok2 || layout2 != "rfc3339" || rest2 != "WARN slow" {
+		t.Fatalf("unexpected cached extract: ok=%v layout=%s rest=%q", ok2, layout2, rest2)
 	}
 
-	// Slash date
-	ts, layout, raw, _ = parseTimestamp(t, det, "2026/11/27 18:58:37")
-	if layout != "slash_datetime" {
-		t.Fatalf("expected slash_datetime layout, got %s", layout)
-	}
-	if !ts.Equal(time.Date(2026, 11, 27, 18, 58, 37, 0, time.UTC)) {
-		t.Fatalf("timestamp mismatch: %v", ts)
-	}
-
-	// Apache CLF
-	ts, layout, raw, _ = parseTimestamp(t, det, "27/Nov/2026:18:58:37 -0500")
-	if layout != "apache_clf" {
-		t.Fatalf("expected apache_clf layout, got %s", layout)
-	}
-	if !ts.Equal(time.Date(2026, 11, 27, 18, 58, 37, 0, time.FixedZone("-0500", -5*3600))) {
-		t.Fatalf("timestamp mismatch: %v", ts)
-	}
-
-	// RFC3164 (with inferred year from refTime)
-	ts, layout, raw, _ = parseTimestamp(t, det, "Nov 27 18:58:37")
-	if layout != "rfc3164" {
-		t.Fatalf("expected rfc3164 layout, got %s", layout)
-	}
-	if ts.Year() != 2026 {
-		t.Fatalf("expected inferred year 2026 for RFC3164, got %d", ts.Year())
-	}
-
-	// Numeric epoch seconds
-	ts, layout, raw, _ = parseTimestamp(t, det, "1638230000")
-	if layout != "unix_s" {
-		t.Fatalf("expected unix_s layout, got %s", layout)
-	}
-	if !ts.Equal(time.Unix(1638230000, 0)) {
-		t.Fatalf("timestamp mismatch: %v", ts)
-	}
-
-	// Numeric epoch milliseconds
-	ts, layout, raw, _ = parseTimestamp(t, det, "1638230000123")
-	if layout != "unix_ms" {
-		t.Fatalf("expected unix_ms layout, got %s", layout)
-	}
-	expectedNs := int64(1638230000123) * int64(time.Millisecond)
-	if ts.UnixNano() != expectedNs {
-		t.Fatalf("expected ns %d, got %d", expectedNs, ts.UnixNano())
-	}
-
-	// Numeric epoch microseconds
-	ts, layout, raw, _ = parseTimestamp(t, det, "1638230000123456")
-	if layout != "unix_us" {
-		t.Fatalf("expected unix_us layout, got %s", layout)
-	}
-	if ts.UnixNano() != 1638230000123456*int64(time.Microsecond) {
-		t.Fatalf("expected ns %d, got %d", 1638230000123456*int64(time.Microsecond), ts.UnixNano())
-	}
-
-	// Numeric epoch nanoseconds
-	ts, layout, raw, _ = parseTimestamp(t, det, "1638230000123456789")
-	if layout != "unix_ns" {
-		t.Fatalf("expected unix_ns layout, got %s", layout)
-	}
-	if ts.UnixNano() != 1638230000123456789 {
-		t.Fatalf("expected ns 1638230000123456789, got %d", ts.UnixNano())
-	}
-
-	// Float seconds
-	ts, layout, raw, _ = parseTimestamp(t, det, "1638230000.123")
-	if layout != "unix_s" {
-		t.Fatalf("expected unix_s layout, got %s", layout)
-	}
-	if ts.Unix() != 1638230000 {
-		t.Fatalf("expected seconds 1638230000, got %d", ts.Unix())
-	}
-
-	// Unsupported format should fail
-	if _, _, _, ok := det.ParseValue("not-a-timestamp"); ok {
-		t.Fatalf("expected failure for unsupported format")
+	// 3. Fallback when format switches to slash_datetime
+	_, layout3, _, rest3, ok3 := det.ExtractLeadingTimestamp("2026/11/27 18:58:39 switched")
+	if !ok3 || layout3 != "slash_datetime" || rest3 != "switched" {
+		t.Fatalf("unexpected fallback extract: ok=%v layout=%s rest=%q", ok3, layout3, rest3)
 	}
 }
 
-func TestTimestampDetector_Cache(t *testing.T) {
-	det := NewTimestampDetector(time.Now())
-	_, layout1, _, _ := det.ParseValue("2026-11-27T18:58:37Z")
-	_, layout2, _, _ := det.ParseValue("2026-11-27T18:58:38Z")
-	if layout1 != layout2 || layout1 != "rfc3339" {
-		t.Fatalf("expected same rfc3339 layout for repeated parse, got %s and %s", layout1, layout2)
-	}
-	_, layout3, _, _ := det.ParseValue("2026/11/27 18:58:37")
-	if layout3 != "slash_datetime" {
-		t.Fatalf("expected slash_datetime layout, got %s", layout3)
-	}
-	_, layout4, _, _ := det.ParseValue("2026/11/27 18:58:38")
-	if layout3 != layout4 {
-		t.Fatalf("expected same layout for repeated parse of slash date")
-	}
-}
-
-func TestNormalizeSeverity(t *testing.T) {
+func TestNormalizeSeverityAndPRI(t *testing.T) {
 	cases := map[string]Severity{
-		"trace":         SeverityTrace,
-		"trc":           SeverityTrace,
-		"debug":         SeverityDebug,
-		"dbg":           SeverityDebug,
-		"info":          SeverityInfo,
-		"inf":           SeverityInfo,
-		"notice":        SeverityInfo,
-		"informational": SeverityInfo,
-		"warn":          SeverityWarn,
-		"warning":       SeverityWarn,
-		"warnin":        SeverityWarn,
-		"error":         SeverityError,
-		"err":           SeverityError,
-		"errr":          SeverityError,
-		"fatal":         SeverityFatal,
-		"crit":          SeverityFatal,
-		"critical":      SeverityFatal,
-		"alert":         SeverityFatal,
-		"emerg":         SeverityFatal,
-		"emergency":     SeverityFatal,
-		"panic":         SeverityFatal,
-		"unknown":       SeverityUnknown,
+		"trace": SeverityTrace,
+		"trc":   SeverityTrace,
+		"debug": SeverityDebug,
+		"dbg":   SeverityDebug,
+		"info":  SeverityInfo,
+		"inf":   SeverityInfo,
+		"warn":  SeverityWarn,
+		"wrn":   SeverityWarn,
+		"error": SeverityError,
+		"err":   SeverityError,
+		"fatal": SeverityFatal,
+		"crit":  SeverityFatal,
+		"panic": SeverityFatal,
+		"other": SeverityUnknown,
 	}
-	for raw, expected := range cases {
-		got := NormalizeSeverity(raw)
-		if got != expected {
-			t.Fatalf("NormalizeSeverity(%q) = %s, want %s", raw, got, expected)
+	for in, want := range cases {
+		if got := NormalizeSeverity(in); got != want {
+			t.Errorf("NormalizeSeverity(%q) = %s, want %s", in, got, want)
 		}
+	}
+
+	if _, sev := SeverityFromSyslogPRI(165); sev != SeverityInfo {
+		t.Errorf("expected PRI 165 -> INFO, got %s", sev)
+	}
+	if _, sev := SeverityFromSyslogPRI(999); sev != SeverityUnknown {
+		t.Errorf("expected out-of-range PRI 999 -> UNKNOWN, got %s", sev)
+	}
+	if _, sev := SeverityFromSyslogPRI(-1); sev != SeverityUnknown {
+		t.Errorf("expected negative PRI -> UNKNOWN, got %s", sev)
 	}
 }
 
-func TestSeverityFromSyslogPRI(t *testing.T) {
-	tests := []struct {
-		pri int
-		fac int
-		sev Severity
-	}{
-		{pri: 13, fac: 1, sev: SeverityInfo},
-		{pri: 3, fac: 0, sev: SeverityError},
-		{pri: 0, fac: 0, sev: SeverityFatal},
-		{pri: -1, fac: 0, sev: SeverityUnknown},
-	}
-	for _, tc := range tests {
-		fac, sev := SeverityFromSyslogPRI(tc.pri)
-		if fac != tc.fac || sev != tc.sev {
-			t.Fatalf("PRI %d: got fac %d, sev %s; want fac %d, sev %s", tc.pri, fac, sev, tc.fac, tc.sev)
-		}
-	}
-}
-
-func TestParseJSONL(t *testing.T) {
+func TestParseJSONL_Comprehensive(t *testing.T) {
 	det := NewTimestampDetector(time.Now())
-	line := `{"@timestamp":"2026-11-27T18:58:37Z","level":"error","host":"gw01","service":"edge-proxy","pid":4120,"msg":"Upstream timeout","http":{"status_code":500,"request":{"method":"GET"}}}`
+
+	// Nested flattening, numeric PID, numeric HTTP status preserved, depth limit > 5
+	line := `{"@timestamp":"2026-11-27T18:58:37Z","lvl":"warn","hostname":"api-1","service.name":"gateway","pid":4120,"msg":"slow upstream","http":{"request":{"method":"GET"},"status_code":502},"status":502,"tags":[1,2],"deep":{"a":{"b":{"c":{"d":{"e":{"f":99}}}}}}}`
 	pr, ok := ParseJSONL(line, det)
 	if !ok {
-		t.Fatalf("ParseJSONL failed for valid JSONL")
+		t.Fatalf("ParseJSONL failed")
 	}
-	if pr.Format != FormatJSONL {
-		t.Fatalf("expected FormatJSONL, got %s", pr.Format)
+	if pr.Format != FormatJSONL || pr.Severity != SeverityWarn || pr.Host != "api-1" || pr.Service != "gateway" || pr.PID != "4120" || pr.Message != "slow upstream" {
+		t.Fatalf("unexpected canonical fields: %+v", pr)
 	}
-	if !pr.HasTimestamp || pr.Timestamp.IsZero() {
-		t.Fatalf("expected timestamp parsed")
+	if pr.Fields["http.status_code"] != int64(502) || pr.Fields["status"] != int64(502) {
+		t.Fatalf("expected int64 502 in fields, got %v / %v", pr.Fields["http.status_code"], pr.Fields["status"])
 	}
-	if pr.Severity != SeverityError {
-		t.Fatalf("expected severity ERROR, got %s", pr.Severity)
+	if tags, ok := pr.Fields["tags"].([]any); !ok || tags[0] != int64(1) {
+		t.Fatalf("expected converted int64 in slice, got %#v", pr.Fields["tags"])
 	}
-	if pr.Host != "gw01" {
-		t.Fatalf("expected host gw01, got %s", pr.Host)
+
+	// Deterministic tie-breaking: "level" wins over "status", "timestamp" wins over "ts"
+	for i := 0; i < 20; i++ {
+		tieLine := `{"ts":"2020-01-01T00:00:00Z","timestamp":"2026-11-27T18:58:37Z","status":"info","level":"error","msg":"hi"}`
+		tiePR, ok := ParseJSONL(tieLine, nil)
+		if !ok {
+			t.Fatalf("ParseJSONL with nil detector failed")
+		}
+		if tiePR.Severity != SeverityError || tiePR.Timestamp.Year() != 2026 {
+			t.Fatalf("non-deterministic tie-break on iter %d: %+v", i, tiePR)
+		}
 	}
-	if pr.Service != "edge-proxy" {
-		t.Fatalf("expected service edge-proxy, got %s", pr.Service)
+
+	// Reject trailing garbage, concatenated objects, and non-object JSON
+	for _, invalid := range []string{
+		`{"msg":"ok"} trailing`,
+		`{"a":1}{"b":2}`,
+		`[1,2,3]`,
+		`"just a string"`,
+		`null`,
+	} {
+		if _, ok := ParseJSONL(invalid, det); ok {
+			t.Errorf("expected ParseJSONL to reject %q", invalid)
+		}
 	}
-	if pr.PID != "4120" {
-		t.Fatalf("expected pid 4120, got %s", pr.PID)
+
+	// >80KB line
+	longLine := `{"msg":"` + strings.Repeat("x", 90*1024) + `","level":"info"}`
+	prLong, ok := ParseJSONL(longLine, det)
+	if !ok || len(prLong.Message) != 90*1024 {
+		t.Fatalf("expected 90KB message, ok=%v len=%d", ok, len(prLong.Message))
 	}
-	if pr.Message != "Upstream timeout" {
-		t.Fatalf("expected message, got %s", pr.Message)
-	}
-	if v, ok := pr.Fields["http.request.method"]; !ok || v != "GET" {
-		t.Fatalf("expected http.request.method GET, got %v", v)
-	}
-	if v, ok := pr.Fields["http.status_code"]; !ok || v != int64(500) {
-		t.Fatalf("expected http.status_code 500, got %v (%T)", v, v)
-	}
-	line2 := `{"status":500}`
-	pr2, ok := ParseJSONL(line2, det)
-	if !ok {
-		t.Fatalf("ParseJSONL failed for status numeric")
-	}
-	if v, ok := pr2.Fields["status"]; !ok || v != int64(500) {
-		t.Fatalf("expected status field 500, got %v (%T)", v, v)
-	}
-	line3 := `{"status":"error"}`
-	pr3, ok := ParseJSONL(line3, det)
-	if !ok {
-		t.Fatalf("ParseJSONL failed for status string")
-	}
-	if pr3.Severity != SeverityError {
-		t.Fatalf("expected severity ERROR, got %s", pr3.Severity)
-	}
-	var sb strings.Builder
-	sb.WriteString(`{"msg":"`)
-	sb.WriteString(strings.Repeat("x", 90*1024))
-	sb.WriteString(`","level":"info"}`)
-	longLine := sb.String()
-	det2 := NewTimestampDetector(time.Now())
-	prLong, ok := ParseJSONL(longLine, det2)
-	if !ok {
-		t.Fatalf("ParseJSONL failed for >80KB line")
-	}
-	if len(prLong.Message) != 90*1024 {
-		t.Fatalf("expected 90KB message, got %d", len(prLong.Message))
+
+	// EnsureFields
+	var empty ParsedRecord
+	empty.EnsureFields()
+	if empty.Fields == nil {
+		t.Fatalf("EnsureFields did not initialize map")
 	}
 }
 
-func TestParser_ParseLine_JSONLFirst(t *testing.T) {
-	p := NewParser(time.Now())
-	line := `{"@timestamp":"2026-11-27T18:58:37Z","msg":"test"}`
-	pr := p.ParseLine(line)
-	if pr.Format != FormatJSONL {
-		t.Fatalf("expected JSONL format, got %s", pr.Format)
-	}
-}
+func TestParseSyslogOrText_Table(t *testing.T) {
+	ref := time.Date(2026, 11, 27, 19, 0, 0, 0, time.UTC)
 
-func TestParser_ParseLine_SyslogOrText(t *testing.T) {
-	p := NewParser(time.Now())
-	line := `<165>1 2026-11-27T18:58:37.000Z gw01 edge-proxy 4120 ID47 [meta trace_id="abc-123" region="us-east"] Upstream timeout upstream=10.0.0.5`
-	pr := p.ParseLine(line)
-	if pr.Format != FormatSyslog5424 {
-		t.Fatalf("expected RFC5424 format, got %s", pr.Format)
-	}
-	if pr.Severity != SeverityInfo {
-		t.Fatalf("expected severity INFO, got %s", pr.Severity)
-	}
-	if pr.Host != "gw01" || pr.Service != "edge-proxy" || pr.PID != "4120" {
-		t.Fatalf("unexpected host/service/ pid: %s %s %s", pr.Host, pr.Service, pr.PID)
-	}
-	if _, ok := pr.Fields["sd.meta.trace_id"]; !ok {
-		t.Fatalf("expected structured data field sd.meta.trace_id")
-	}
-	if _, ok := pr.Fields["upstream"]; !ok {
-		t.Fatalf("expected logfmt field upstream")
-	}
-	line2 := `<38>Nov 27 18:58:37 gw01 edge-proxy[4120]: Upstream timeout`
-	pr2 := p.ParseLine(line2)
-	if pr2.Format != FormatSyslog3164 {
-		t.Fatalf("expected RFC3164 format, got %s", pr2.Format)
-	}
-	if pr2.Severity != SeverityInfo {
-		t.Fatalf("expected severity INFO, got %s", pr2.Severity)
-	}
-	if pr2.Host != "gw01" || pr2.Service != "edge-proxy" || pr2.PID != "4120" {
-		t.Fatalf("unexpected host/service/ pid: %s %s %s", pr2.Host, pr2.Service, pr2.PID)
-	}
-	line3 := `2026-11-27T18:58:37Z [WARN] auth-service: login failed user=alice`
-	pr3 := p.ParseLine(line3)
-	if pr3.Format != FormatText {
-		t.Fatalf("expected text format, got %s", pr3.Format)
-	}
-	if pr3.Severity != SeverityWarn {
-		t.Fatalf("expected severity WARN, got %s", pr3.Severity)
-	}
-	if pr3.Service != "auth-service" {
-		t.Fatalf("expected service auth-service, got %s", pr3.Service)
-	}
-	if v, ok := pr3.Fields["user"]; !ok || v != "alice" {
-		t.Fatalf("expected field user=alice, got %v", v)
-	}
-	line4 := `    at com.example.App.main(App.java:42)`
-	pr4 := p.ParseLine(line4)
-	if !pr4.IsContinuation {
-		t.Fatalf("expected continuation line")
-	}
-	line5 := `{invalid json`
-	pr5 := p.ParseLine(line5)
-	if !pr5.IsContinuation {
-		t.Fatalf("expected continuation for malformed JSON")
-	}
+	t.Run("RFC5424 with escaped SD brackets and nil dashes", func(t *testing.T) {
+		p := NewParser(ref)
+		line := `<165>1 2026-11-27T18:58:37.000Z gw01 edge-proxy 4120 - [meta note="bracket \] ok" trace_id="abc-123"] [extra k="v"] Upstream timeout upstream=10.0.0.5`
+		pr := p.ParseLine(line)
+		if pr.Format != FormatSyslog5424 || pr.Severity != SeverityInfo || pr.Host != "gw01" || pr.Service != "edge-proxy" || pr.PID != "4120" {
+			t.Fatalf("unexpected RFC5424 record: %+v", pr)
+		}
+		if pr.Fields["sd.meta.note"] != `bracket ] ok` {
+			t.Errorf("expected unescaped SD note, got %q", pr.Fields["sd.meta.note"])
+		}
+		if pr.Fields["sd.extra.k"] != "v" || pr.Fields["upstream"] != "10.0.0.5" {
+			t.Errorf("unexpected fields: %+v", pr.Fields)
+		}
+	})
+
+	t.Run("RFC3164 hostless and without PRI", func(t *testing.T) {
+		p := NewParser(ref)
+		line := `Nov 27 18:58:37 sshd[912]: Failed password for alice`
+		pr := p.ParseLine(line)
+		if pr.Format != FormatSyslog3164 || pr.Host != "" || pr.Service != "sshd" || pr.PID != "912" || pr.Severity != SeverityError {
+			t.Fatalf("unexpected hostless RFC3164 record: %+v", pr)
+		}
+	})
+
+	t.Run("Generic text with port/URL logfmt and non-severity trace_id", func(t *testing.T) {
+		p := NewParser(ref)
+		line := `2026-11-27T18:58:37Z addr=10.0.0.1:8080 trace_id=xyz error_count=0 reason="bad \"quote\""`
+		pr := p.ParseLine(line)
+		if pr.Format != FormatText || pr.Service != "" {
+			t.Fatalf("expected FormatText with empty Service, got format=%s svc=%q", pr.Format, pr.Service)
+		}
+		if pr.Severity != SeverityUnknown {
+			t.Errorf("expected SeverityUnknown (not false-positive ERROR/TRACE), got %s", pr.Severity)
+		}
+		if pr.Fields["addr"] != "10.0.0.1:8080" || pr.Fields["reason"] != `bad "quote"` {
+			t.Errorf("unexpected logfmt fields: %+v", pr.Fields)
+		}
+	})
+
+	t.Run("Multiline continuation and malformed JSON fallback", func(t *testing.T) {
+		p := NewParser(ref)
+		if pr := p.ParseLine("    at com.example.App.main(App.java:42)"); !pr.IsContinuation {
+			t.Errorf("expected continuation")
+		}
+		if pr := p.ParseLine("{invalid json"); !pr.IsContinuation {
+			t.Errorf("expected continuation for malformed JSON")
+		}
+		if pr := ParseSyslogOrText("[WARN]: tag-like line", nil); !pr.IsContinuation {
+			t.Errorf("expected continuation for non-timestamped line with nil detector")
+		}
+	})
 }

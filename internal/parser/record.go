@@ -37,7 +37,7 @@ func NormalizeSeverity(raw string) Severity {
 		return SeverityDebug
 	case "info", "inf", "notice", "informational":
 		return SeverityInfo
-	case "warn", "warning", "warnin":
+	case "warn", "warning", "warnin", "wrn":
 		return SeverityWarn
 	case "error", "err", "errr":
 		return SeverityError
@@ -48,9 +48,9 @@ func NormalizeSeverity(raw string) Severity {
 	}
 }
 
-// SeverityFromSyslogPRI extracts facility and canonical severity from a syslog PRI value.
+// SeverityFromSyslogPRI extracts facility and canonical severity from a syslog PRI value (0..191).
 func SeverityFromSyslogPRI(pri int) (facility int, sev Severity) {
-	if pri < 0 {
+	if pri < 0 || pri > 191 {
 		return 0, SeverityUnknown
 	}
 	facility = pri >> 3

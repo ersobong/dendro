@@ -9,13 +9,16 @@ import (
 
 var (
 	priRegex      = regexp.MustCompile(`^<(\d+)>`)
-	sdBlockRegex  = regexp.MustCompile(`\[[^\]]*\]`)
 	rfc5424Prefix = regexp.MustCompile(`^<(\d+)>(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$`)
+	nilTime       time.Time
 )
 
 // ParseSyslogOrText parses RFC 5424 syslog, RFC 3164 syslog, generic timestamped text+logfmt,
 // or marks non-timestamped lines as multiline continuations.
 func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
+	if det == nil {
+		det = NewTimestampDetector(nilTime)
+	}
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return ParsedRecord{Format: FormatText, IsContinuation: true, Severity: SeverityUnknown, Message: line}
@@ -39,24 +42,9 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 				fields["msgid"] = msgID
 			}
 
-			// Extract leading structured data blocks if present (not "-").
 			restMsg := rest
 			if strings.HasPrefix(rest, "[") {
-				// Consume contiguous [...] structured data blocks before message.
-				idx := 0
-				for idx < len(rest) && rest[idx] == '[' {
-					end := strings.IndexByte(rest[idx:], ']')
-					if end == -1 {
-						break
-					}
-					block := rest[idx : idx+end+1]
-					parseSDBlock(block, fields)
-					idx += end + 1
-					for idx < len(rest) && rest[idx] == ' ' {
-						idx++
-					}
-				}
-				restMsg = strings.TrimSpace(rest[idx:])
+				restMsg = parseAllSDBlocks(rest, fields)
 			} else if strings.HasPrefix(rest, "- ") || rest == "-" {
 				restMsg = strings.TrimSpace(strings.TrimPrefix(rest, "-"))
 			}
@@ -99,14 +87,21 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 		}
 	}
 
-	// 3. RFC 3164 BSD syslog: leading "rfc3164" timestamp (or explicit <PRI>) + HOST APP[PID]: MSG
+	// 3. RFC 3164 BSD syslog: leading "rfc3164" timestamp (or explicit <PRI>) + [HOST] APP[PID]: MSG
 	if layout == "rfc3164" || pri != -1 {
 		host := ""
 		afterHost := restAfterTS
 		if idx := strings.IndexByte(afterHost, ' '); idx != -1 {
-			host = afterHost[:idx]
-			afterHost = strings.TrimSpace(afterHost[idx+1:])
-		} else {
+			firstTok := afterHost[:idx]
+			// If the first token is already a syslog tag (ends with ':' or contains '['...']:'),
+			// treat this as a hostless RFC 3164 line.
+			if strings.HasSuffix(firstTok, ":") {
+				afterHost = strings.TrimSpace(afterHost)
+			} else {
+				host = firstTok
+				afterHost = strings.TrimSpace(afterHost[idx+1:])
+			}
+		} else if !strings.HasSuffix(afterHost, ":") {
 			host = afterHost
 			afterHost = ""
 		}
@@ -149,7 +144,7 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 				rem = strings.TrimSpace(rem[idx+1:])
 			}
 		}
-	} else if idx := strings.IndexByte(rem, ':'); idx > 0 && idx < 16 && !strings.ContainsRune(rem[:idx], ' ') {
+	} else if idx := strings.IndexByte(rem, ':'); idx > 0 && idx < 16 && !strings.ContainsAny(rem[:idx], " =/") {
 		if s := NormalizeSeverity(rem[:idx]); s != SeverityUnknown {
 			sev = s
 			rem = strings.TrimSpace(rem[idx+1:])
@@ -162,7 +157,7 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 	}
 
 	svc := ""
-	if idx := strings.IndexByte(rem, ':'); idx > 0 && !strings.ContainsRune(rem[:idx], ' ') {
+	if idx := strings.IndexByte(rem, ':'); idx > 0 && !strings.ContainsAny(rem[:idx], " =/") {
 		svc = rem[:idx]
 		rem = strings.TrimSpace(rem[idx+1:])
 	}
@@ -186,6 +181,9 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 }
 
 // Parser wraps a TimestampDetector to parse heterogeneous log lines sequentially.
+//
+// Parser is not safe for concurrent use across multiple goroutines; create one
+// instance per file or goroutine.
 type Parser struct {
 	det *TimestampDetector
 }
@@ -223,13 +221,46 @@ func parseSyslogTag(s string) (app, pid, msg string) {
 		return "", "", s
 	}
 	msg = strings.TrimSpace(s[colon+1:])
-	if open := strings.IndexByte(tag, '['); open != -1 && strings.HasSuffix(tag, "]") {
+	if open := strings.IndexByte(tag, '['); open > 0 && strings.HasSuffix(tag, "]") {
 		app = tag[:open]
 		pid = tag[open+1 : len(tag)-1]
 	} else {
 		app = tag
 	}
 	return app, pid, msg
+}
+
+// parseAllSDBlocks scans contiguous RFC 5424 structured-data blocks, respecting
+// quoted strings and escaped '\]' / '\"' / '\\' sequences, and returns the remaining message.
+func parseAllSDBlocks(s string, fields map[string]any) string {
+	i := 0
+	for i < len(s) && s[i] == '[' {
+		inQuotes := false
+		j := i + 1
+		closed := false
+		for j < len(s) {
+			if s[j] == '\\' && j+1 < len(s) {
+				j += 2
+				continue
+			}
+			if s[j] == '"' {
+				inQuotes = !inQuotes
+			} else if s[j] == ']' && !inQuotes {
+				closed = true
+				break
+			}
+			j++
+		}
+		if !closed {
+			break
+		}
+		parseSDBlock(s[i:j+1], fields)
+		i = j + 1
+		for i < len(s) && s[i] == ' ' {
+			i++
+		}
+	}
+	return strings.TrimSpace(s[i:])
 }
 
 func parseSDBlock(block string, fields map[string]any) {
@@ -254,7 +285,23 @@ func parseSDBlock(block string, fields map[string]any) {
 	}
 }
 
-// parseLogfmt scans s for key=value (and key="quoted value") pairs, skipping prose tokens.
+func isValidLogfmtKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum || c == '_' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// parseLogfmt scans s for key=value (and key="quoted value") pairs, skipping prose tokens
+// and unescaping \" / \' / \\ / \] inside quoted values.
 func parseLogfmt(s string) map[string]any {
 	fields := make(map[string]any)
 	i := 0
@@ -275,7 +322,6 @@ func parseLogfmt(s string) map[string]any {
 			i++
 		}
 		if eq <= start {
-			// Prose token without key=; skip rest of token.
 			for i < len(s) && s[i] != ' ' && s[i] != '\t' {
 				i++
 			}
@@ -285,46 +331,51 @@ func parseLogfmt(s string) map[string]any {
 		valStart := eq + 1
 		if valStart < len(s) && (s[valStart] == '"' || s[valStart] == '\'') {
 			quote := s[valStart]
+			var sb strings.Builder
 			j := valStart + 1
 			for j < len(s) && s[j] != quote {
 				if s[j] == '\\' && j+1 < len(s) {
+					sb.WriteByte(s[j+1])
 					j += 2
 					continue
 				}
+				sb.WriteByte(s[j])
 				j++
 			}
-			val := s[valStart+1 : j]
 			if j < len(s) && s[j] == quote {
 				j++
 			}
 			i = j
-			fields[key] = val
+			if isValidLogfmtKey(key) {
+				fields[key] = sb.String()
+			}
 		} else {
 			j := valStart
 			for j < len(s) && s[j] != ' ' && s[j] != '\t' {
 				j++
 			}
-			fields[key] = s[valStart:j]
+			val := s[valStart:j]
 			i = j
+			if isValidLogfmtKey(key) {
+				fields[key] = val
+			}
 		}
 	}
 	return fields
 }
 
 func inferSeverityFromMsg(msg string) Severity {
-	upper := strings.ToUpper(msg)
-	switch {
-	case strings.Contains(upper, "FATAL") || strings.Contains(upper, "CRITICAL") || strings.Contains(upper, "PANIC"):
-		return SeverityFatal
-	case strings.Contains(upper, "ERROR") || strings.Contains(upper, "FAILED"):
-		return SeverityError
-	case strings.Contains(upper, "WARN"):
-		return SeverityWarn
-	case strings.Contains(upper, "DEBUG"):
-		return SeverityDebug
-	case strings.Contains(upper, "TRACE"):
-		return SeverityTrace
-	default:
-		return SeverityUnknown
+	for _, tok := range strings.Fields(msg) {
+		if strings.ContainsRune(tok, '=') {
+			continue
+		}
+		cleaned := strings.Trim(tok, "[]():,;!?\"'")
+		if sev := NormalizeSeverity(cleaned); sev != SeverityUnknown {
+			return sev
+		}
+		if strings.EqualFold(cleaned, "failed") || strings.EqualFold(cleaned, "failure") {
+			return SeverityError
+		}
 	}
+	return SeverityUnknown
 }
