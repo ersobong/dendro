@@ -1,0 +1,11 @@
+# Binaries
+bin/
+dendro
+
+# Local machine configuration (contains personal/LAN endpoints & keys)
+.dendro.json
+*.local.json
+
+# OS / Editor artifacts
+.DS_Store
+*.swp

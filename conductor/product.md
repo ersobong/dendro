@@ -1,0 +1,78 @@
+# Product Vision & Specification (`dendro`)
+
+## 1. Overview
+- **License**: MIT License
+
+`dendro` is a local-first, AI-assisted CLI and interactive log analysis tool written in Go. Named after *dendrochronology* (the science of reading rings in timber/logs to reconstruct timelines of events), it combines deterministic, high-throughput streaming log parsing and indexing with an OpenAI-compatible tool-calling LLM agent (defaulting to a locally hosted `gpt-oss-20b` endpoint at `http://localhost:11434/v1`, while configurable via local config file, environment variables, or CLI flags for any OpenAI-compatible provider).
+
+The tool allows engineers, SREs, and operators to point at a single log file or a directory of heterogeneous log files and immediately inspect inferred schemas, correlate events across timelines, and ask natural-language questions backed by exact file and line citations—without pre-defining log schemas or timestamp formats, and without blowing past LLM context window budgets on multi-gigabyte log files.
+
+---
+
+## 2. Target Audience & Use Cases
+- **Developers & SREs debugging incidents**: Quickly correlate events across multiple log files (e.g., application JSONL logs + system `/var/log/syslog` files) within a specific time window.
+- **Security & Operations analysts exploring unfamiliar logs**: Discover what fields exist in an unknown log dump, distinguish standard fields (timestamp, severity, host, service, pid, message) from domain-specific or opaque fields, and get educated, confidence-scored semantic guesses for custom keys or positional tokens.
+- **Privacy- and cost-conscious engineering teams**: Analyze sensitive production logs completely on-premises/LAN using a local GPU model (`gpt-oss-20b`) with optional fallback to any OpenAI-compatible cloud endpoint.
+
+---
+
+## 3. Core Capabilities
+
+### 3.1 Zero-Prompt Multi-Format Log Ingestion
+- **Single-File & Directory Ingestion**: Accept a path to a single file or a directory (recursively scanning or filtering relevant log files).
+- **Supported Log Families**:
+  - **JSON / JSONL (NDJSON)**: Nested or flat JSON objects per line, with varied key naming conventions (`ts`, `timestamp`, `@timestamp`, `time`, `level`, `severity`, `msg`, `message`, etc.).
+  - **Syslog-style & Unstructured/Semi-structured Text Logs**:
+    - RFC 3164 (BSD syslog: `Mmm dd hh:mm:ss host app[pid]: message`)
+    - RFC 5424 (`<pri>version timestamp host app procid msgid [structured-data] msg`)
+    - Common application text logs and `key=value` (logfmt) tails embedded inside syslog/text lines.
+- **Scale-Agnostic Processing**: Handle both small log snippets (KB) and very large log files (hundreds of MB to multi-GB) via streaming line readers, reservoir/stratified sampling for schema inference, and indexed/streaming query execution so the LLM never ingests raw multi-megabyte payloads directly.
+
+### 3.2 Automatic Timestamp Detection & Normalization
+- Detect and parse timestamps automatically without user format prompts across common representations:
+  - ISO-8601 / RFC 3339 (with/without timezone offsets, fractional seconds: nano/micro/milli)
+  - RFC 3164 BSD syslog timestamps (`Nov 27 18:58:37`, inferring year intelligently from file mtime or current clock)
+  - RFC 2822 / RFC 1123 / Apache Common Log timestamps
+  - Unix epoch timestamps (seconds, milliseconds, microseconds, nanoseconds—both numeric and stringified)
+  - Common custom date-time layouts (`YYYY/MM/DD HH:MM:SS`, `YYYY-MM-DD HH:MM:SS,mmm`, etc.)
+- Normalize all detected timestamps internally to UTC (`time.Time` / Unix epoch nanoseconds) while preserving raw strings and detected format descriptors for display and auditability.
+
+### 3.3 Schema Discovery & Educated Field Inference
+- **Deterministic Core Field Identification**:
+  - Automatically identify canonical fields: `timestamp`, `level`/`severity`, `host`, `service`/`app`, `pid`/`procid`, `message`, and structured key-value attributes.
+  - Collect statistical profiles per field: presence ratio (% of lines), inferred primitive type (`string`, `int`, `float`, `bool`, `ip`, `uuid`, `timestamp`, `url`, `enum`), cardinality estimate, and representative sample values.
+- **LLM-Assisted Semantic Field Guesses**:
+  - Feed a compact statistical summary + representative log samples to the configured LLM to generate **educated semantic guesses** for non-obvious or domain-specific fields (e.g., `req_dur_ms` -> *"HTTP request latency in milliseconds"*, `x_ trace_id` / positional token #4 -> *"Distributed trace correlation ID"*, confidence score `high`/`medium`/`low`, and rationale).
+
+### 3.4 Hybrid Agentic Natural-Language Q&A & Timeline Correlation
+- **Tool-Calling Investigation Loop**:
+  - Instead of stuffing entire log files into the prompt, the LLM agent is equipped with deterministic local query tools:
+    - `get_log_overview`: Summary of ingested files, line counts, format types, time bounds, and severity breakdown.
+    - `get_inferred_schema`: Canonical and inferred fields with sample values and semantic descriptions.
+    - `query_logs`: Filter across one or all files by normalized time range (`start_time`, `end_time`), severity level, file path, field key/value predicates, or substring/regex match, with pagination/limits.
+    - `aggregate_logs`: Group and count records by field, severity, file, or time bucket (e.g., error counts per minute or top status codes).
+    - `get_log_context`: Retrieve surrounding lines (`±N` lines by line number or `±Δt` window across files) around a specific file and line number for cross-file root-cause correlation.
+- **Grounded Answers with Citations**:
+  - Every factual claim or event referenced in an answer must cite the source file path and line number(s) (e.g., `[auth.log:1420]`, `[api.jsonl:88-92]`).
+
+### 3.5 CLI & Interactive REPL Experience
+- **One-Shot CLI Commands**:
+  - `dendro inspect <path>`: Output the discovered schema, timestamp format, time range, severity breakdown, and LLM-inferred field descriptions (supports human-readable table/Markdown and `--json`).
+  - `dendro ask <path> "<question>"`: Run a one-shot natural-language query against the file or directory and print the grounded answer with citations.
+- **Interactive REPL / Chat Session**:
+  - `dendro chat <path>`: Launch an interactive terminal session where the file/directory is indexed/profiled once on startup, allowing multi-turn follow-up questions, slash commands (`/schema`, `/files`, `/time <start> <end>`, `/model`, `/help`, `/quit`), and conversational investigation.
+
+### 3.6 OpenAI-Compatible Provider Configuration
+- **Default Configuration**:
+  - Base URL: `http://localhost:11434/v1`
+  - Model: `ggml-org/gpt-oss-20b-GGUF:mxfp4`
+  - API Key: `local-key`
+- **Universal Compatibility & Local Overrides**:
+  - Configurable via a local configuration file (e.g., `.dendro.json` / `~/.config/dendro/config.json`, gitignored in the workspace for machine-specific endpoints), environment variables (`DENDRO_BASE_URL`, `DENDRO_MODEL`, `DENDRO_API_KEY` or standard `OPENAI_BASE_URL`, `OPENAI_API_KEY`), or CLI flags (`--config`, `--base-url`, `--model`, `--api-key`, `--timeout`) so it works seamlessly with any OpenAI-compatible local or cloud server.
+
+---
+
+## 4. Non-Goals (Initial Scope)
+- Real-time distributed log shipping / daemon ingestion (e.g., acting as a network syslog server or Fluentd replacement).
+- Graphical web frontend or heavy external database servers (e.g., Elasticsearch/ClickHouse clusters).
+- Requiring vector embeddings or an external embedding model to function.

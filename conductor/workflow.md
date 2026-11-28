@@ -1,0 +1,37 @@
+# Development Workflow (`dendro`)
+
+This project follows **Conductor Spec-Driven Development (SDD)**. All product requirements, technical constraints, and implementation plans live inside `conductor/` as version-controlled Markdown files.
+
+---
+
+## 1. Core Principles
+
+1. **Spec First, Code Second**:
+   - No feature or major change is implemented without an active track registered in `conductor/tracks.md` and backed by `spec.md` and `plan.md` under `conductor/tracks/<track-id>/`.
+2. **Keep Plans Living**:
+   - As tasks and phases are completed during implementation, check off `[x]` items in the track's `plan.md` and update track status in `conductor/tracks.md`.
+3. **Deterministic & Verified Execution**:
+   - Verify all packages and changes locally with `go test -race ./...` and `go vet ./...`.
+4. **Pull-Request-First Git Workflow**:
+   - Follow the global rule: never push directly to `main`/`master` on remote repositories. Use descriptive feature branches (`feat/<slug>` or `fix/<slug>`) and open Pull Requests via `gh pr create`.
+
+---
+
+## 2. Track Lifecycle
+
+### Phase 1: Specification (`spec.md`)
+Each track directory `conductor/tracks/<track-id>/` contains a `spec.md` defining:
+- **Objective & Scope**: What problem this track solves.
+- **Functional Requirements**: Concrete inputs, outputs, CLI signatures, or data structures.
+- **Acceptance Criteria**: Verifiable conditions that must hold true for the track to be marked complete.
+
+### Phase 2: Implementation Plan (`plan.md`)
+Each track directory contains a `plan.md` broken into sequential **Checkpoints / Phases**:
+- Each checkpoint lists granular tasks (`- [ ] ...`) and an explicit **Verification Step** (e.g., `go test ./internal/parser/... -v`).
+
+### Phase 3: Verification & Sign-off
+Before marking a track complete (`[x]` in `conductor/tracks.md`):
+- All unit and integration tests pass: `go test -race ./...`
+- Static analysis passes: `go vet ./...`
+- Binary builds cleanly: `go build ./cmd/dendro`
+- CLI commands are smoke-tested against sample fixtures in `testdata/`.
