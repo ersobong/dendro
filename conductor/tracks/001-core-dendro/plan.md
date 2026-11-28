@@ -6,12 +6,12 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 ---
 
 ## Checkpoint 1: Go Module Bootstrap & Configuration (`internal/config`)
-- [ ] Initialize `go.mod` (`module dendro`).
-- [ ] Create `.gitignore` (ignoring `.dendro.json`, `bin/`, etc.) and create the active local `.dendro.json` configuration file for local environment & testing.
-- [ ] Implement `internal/config`:
+- [x] Initialize `go.mod` (`module dendro`).
+- [x] Create `.gitignore` (ignoring `.dendro.json`, `bin/`, etc.) and create the active local `.dendro.json` configuration file for local environment & testing.
+- [x] Implement `internal/config`:
   - Configuration struct supporting `BaseURL` (built-in default `http://localhost:11434/v1`), `Model` (default `ggml-org/gpt-oss-20b-GGUF:mxfp4`), `APIKey` (default `local-key`), `Timeout` (`180s`), `MaxTurns` (`12`), `NoLLM` (`bool`), and `JSONOutput` (`bool`).
   - Automatic loading from `.dendro.json` (or `--config`), environment variable resolution (`DENDRO_*` with fallback to `OPENAI_*`), and CLI flag binding helpers.
-- [ ] Write unit tests in `internal/config/config_test.go` verifying defaults, config file loading, env overrides, and flag precedence.
+- [x] Write unit tests in `internal/config/config_test.go` verifying defaults, config file loading, env overrides, and flag precedence.
 - **Verification**: `go test ./internal/config/... -v`
 
 ---
