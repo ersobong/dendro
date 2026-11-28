@@ -20,7 +20,7 @@ type tsMatcher struct {
 var leadingMatchers = []tsMatcher{
 	{
 		name:  "rfc3339",
-		regex: regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)`),
+		regex: regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:(?:Z|[+-]\d{2}:?\d{2})\b)?)`),
 		layouts: []string{
 			time.RFC3339Nano,
 			"2006-01-02T15:04:05.999999999Z0700",
@@ -30,7 +30,7 @@ var leadingMatchers = []tsMatcher{
 	},
 	{
 		name:  "iso8601_space",
-		regex: regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)`),
+		regex: regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2})\b)?)`),
 		layouts: []string{
 			"2006-01-02 15:04:05.999999999Z07:00",
 			"2006-01-02 15:04:05.999999999Z0700",
@@ -313,10 +313,10 @@ func (td *TimestampDetector) parseInt64Epoch(v int64, raw string) (time.Time, st
 	switch {
 	case v >= 1_000_000_000_000_000_000: // 19 digits: nanoseconds
 		return time.Unix(0, v).UTC(), "unix_ns", raw, true
-	case v >= 1_000_000_000_000_000: // 16 digits: microseconds
-		return time.Unix(0, v*int64(time.Microsecond)).UTC(), "unix_us", raw, true
-	case v >= 1_000_000_000_000: // 13 digits: milliseconds
-		return time.Unix(0, v*int64(time.Millisecond)).UTC(), "unix_ms", raw, true
+	case v >= 1_000_000_000_000_000: // 16-18 digits: microseconds
+		return time.UnixMicro(v).UTC(), "unix_us", raw, true
+	case v >= 1_000_000_000_000: // 13-15 digits: milliseconds
+		return time.UnixMilli(v).UTC(), "unix_ms", raw, true
 	default: // seconds
 		return time.Unix(v, 0).UTC(), "unix_s", raw, true
 	}

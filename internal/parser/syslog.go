@@ -10,14 +10,13 @@ import (
 var (
 	priRegex      = regexp.MustCompile(`^<(\d+)>`)
 	rfc5424Prefix = regexp.MustCompile(`^<(\d+)>(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$`)
-	nilTime       time.Time
 )
 
 // ParseSyslogOrText parses RFC 5424 syslog, RFC 3164 syslog, generic timestamped text+logfmt,
 // or marks non-timestamped lines as multiline continuations.
 func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 	if det == nil {
-		det = NewTimestampDetector(nilTime)
+		det = NewTimestampDetector(time.Time{})
 	}
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
@@ -93,8 +92,7 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 		afterHost := restAfterTS
 		if idx := strings.IndexByte(afterHost, ' '); idx != -1 {
 			firstTok := afterHost[:idx]
-			// If the first token is already a syslog tag (ends with ':' or contains '['...']:'),
-			// treat this as a hostless RFC 3164 line.
+			// If the first token ends with ':', treat this as a hostless RFC 3164 line.
 			if strings.HasSuffix(firstTok, ":") {
 				afterHost = strings.TrimSpace(afterHost)
 			} else {
@@ -144,7 +142,8 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 				rem = strings.TrimSpace(rem[idx+1:])
 			}
 		}
-	} else if idx := strings.IndexByte(rem, ':'); idx > 0 && idx < 16 && !strings.ContainsAny(rem[:idx], " =/") {
+	} else if idx := strings.IndexByte(rem, ':'); idx > 0 && idx < 16 && !strings.ContainsAny(rem[:idx], " =/") &&
+		(idx+1 == len(rem) || rem[idx+1] == ' ' || rem[idx+1] == '\t') {
 		if s := NormalizeSeverity(rem[:idx]); s != SeverityUnknown {
 			sev = s
 			rem = strings.TrimSpace(rem[idx+1:])
@@ -157,12 +156,23 @@ func ParseSyslogOrText(line string, det *TimestampDetector) ParsedRecord {
 	}
 
 	svc := ""
-	if idx := strings.IndexByte(rem, ':'); idx > 0 && !strings.ContainsAny(rem[:idx], " =/") {
+	if idx := strings.IndexByte(rem, ':'); idx > 0 && !strings.ContainsAny(rem[:idx], " =/") &&
+		(idx+1 == len(rem) || rem[idx+1] == ' ' || rem[idx+1] == '\t') {
 		svc = rem[:idx]
 		rem = strings.TrimSpace(rem[idx+1:])
 	}
 
 	fields := parseLogfmt(rem)
+	if sev == SeverityUnknown {
+		for _, k := range []string{"level", "severity", "lvl"} {
+			if rawLevel, ok := fields[k].(string); ok {
+				if s := NormalizeSeverity(rawLevel); s != SeverityUnknown {
+					sev = s
+					break
+				}
+			}
+		}
+	}
 	if sev == SeverityUnknown {
 		sev = inferSeverityFromMsg(rem)
 	}
@@ -214,6 +224,9 @@ func nilDash(s string) string {
 func parseSyslogTag(s string) (app, pid, msg string) {
 	colon := strings.IndexByte(s, ':')
 	if colon == -1 {
+		return "", "", s
+	}
+	if colon+1 < len(s) && s[colon+1] != ' ' && s[colon+1] != '\t' {
 		return "", "", s
 	}
 	tag := s[:colon]

@@ -211,6 +211,22 @@ func TestTimestampDetector_ParseValue_Table(t *testing.T) {
 			wantTime:   time.Unix(1638230000, 0).UTC(),
 		},
 		{
+			name:       "14-digit epoch ms without int64 overflow",
+			ref:        ref,
+			input:      int64(10000000000000),
+			wantOK:     true,
+			wantLayout: "unix_ms",
+			wantTime:   time.UnixMilli(10000000000000).UTC(),
+		},
+		{
+			name:       "17-digit epoch us without int64 overflow",
+			ref:        ref,
+			input:      int64(10000000000000000),
+			wantOK:     true,
+			wantLayout: "unix_us",
+			wantTime:   time.UnixMicro(10000000000000000).UTC(),
+		},
+		{
 			name:       "json.Number epoch ms",
 			ref:        ref,
 			input:      json.Number("1638230000123"),
@@ -284,6 +300,12 @@ func TestTimestampDetector_ExtractLeadingTimestamp_CacheAndFallback(t *testing.T
 	_, layout3, _, rest3, ok3 := det.ExtractLeadingTimestamp("2026/11/27 18:58:39 switched")
 	if !ok3 || layout3 != "slash_datetime" || rest3 != "switched" {
 		t.Fatalf("unexpected fallback extract: ok=%v layout=%s rest=%q", ok3, layout3, rest3)
+	}
+
+	// 4. Space-separated ISO-8601 must not consume leading 'Z' from prose words like Zookeeper
+	_, layout4, raw4, rest4, ok4 := det.ExtractLeadingTimestamp("2026-11-27 18:58:37 Zookeeper started")
+	if !ok4 || layout4 != "iso8601_space" || raw4 != "2026-11-27 18:58:37" || rest4 != "Zookeeper started" {
+		t.Fatalf("Zookeeper Z-prefix was corrupted: ok=%v layout=%s raw=%q rest=%q", ok4, layout4, raw4, rest4)
 	}
 }
 
@@ -419,6 +441,35 @@ func TestParseSyslogOrText_Table(t *testing.T) {
 		}
 		if pr.Fields["addr"] != "10.0.0.1:8080" || pr.Fields["reason"] != `bad "quote"` {
 			t.Errorf("unexpected logfmt fields: %+v", pr.Fields)
+		}
+	})
+
+	t.Run("Generic text bare host:port, URLs, [LEVEL] service, and explicit logfmt level", func(t *testing.T) {
+		p := NewParser(ref)
+
+		prHost := p.ParseLine(`2026-11-27T18:58:37Z INFO 10.0.0.1:8080 connection refused`)
+		if prHost.Service != "" || prHost.Severity != SeverityInfo || prHost.Message != "10.0.0.1:8080 connection refused" {
+			t.Fatalf("bare host:port corrupted service/message: %+v", prHost)
+		}
+
+		prURL := p.ParseLine(`2026-11-27T18:58:37Z INFO https://api.example.com/health failed`)
+		if prURL.Service != "" || prURL.Severity != SeverityInfo || prURL.Message != "https://api.example.com/health failed" {
+			t.Fatalf("URL corrupted service/message: %+v", prURL)
+		}
+
+		prSvc := p.ParseLine(`2026-11-27T18:58:37Z [WARN] auth-service: login failed user=alice`)
+		if prSvc.Severity != SeverityWarn || prSvc.Service != "auth-service" || prSvc.Fields["user"] != "alice" {
+			t.Fatalf("unexpected [WARN] service parse: %+v", prSvc)
+		}
+
+		prLevel := p.ParseLine(`2026-11-27T18:58:37Z level=warn msg="health check failed"`)
+		if prLevel.Severity != SeverityWarn {
+			t.Fatalf("expected explicit logfmt level=warn to win over message keyword, got %s", prLevel.Severity)
+		}
+
+		prBadPRI := p.ParseLine(`<999>1 2026-11-27T18:58:37Z gw01 app 1 - - hello`)
+		if prBadPRI.Format != FormatSyslog5424 || prBadPRI.Severity != SeverityUnknown {
+			t.Fatalf("expected out-of-range PRI to yield SeverityUnknown, got %+v", prBadPRI)
 		}
 	})
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 )
 
 var (
@@ -21,7 +22,7 @@ var (
 // Returns (_, false) if the line is not a valid single JSON object.
 func ParseJSONL(line string, det *TimestampDetector) (ParsedRecord, bool) {
 	if det == nil {
-		det = NewTimestampDetector(nilTime)
+		det = NewTimestampDetector(time.Time{})
 	}
 	dec := json.NewDecoder(strings.NewReader(line))
 	dec.UseNumber()
