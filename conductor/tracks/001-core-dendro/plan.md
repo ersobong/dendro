@@ -17,7 +17,7 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 ---
 
 ## Checkpoint 2: Zero-Prompt Timestamp & Multi-Format Log Parser (`internal/parser`)
-- [ ] Implement `internal/parser/timestamp.go`:
+- [x] Implement `internal/parser/timestamp.go`:
   - Auto-detection across RFC 3339 / ISO-8601 variants (with `T` or space, `.` or `,` fractional seconds, `Z` or `±HH:MM` or timezone-less), RFC 3164 BSD syslog (`Mmm dd hh:mm:ss` with reference year inference), Apache CLF, slash dates, and Unix epochs (s, ms, us, ns).
   - Per-file `TimestampDetector` that caches the last matched layout for `O(1)` fast-path parsing.
 - [ ] Implement `internal/parser/record.go` & format parsers:
