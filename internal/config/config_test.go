@@ -1,0 +1,283 @@
+package config
+
+import (
+	"encoding/json"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func clearProviderEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"DENDRO_BASE_URL", "OPENAI_BASE_URL",
+		"DENDRO_MODEL", "OPENAI_MODEL",
+		"DENDRO_API_KEY", "OPENAI_API_KEY",
+		"DENDRO_TIMEOUT_SECONDS", "DENDRO_MAX_TURNS",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("HOME", t.TempDir())
+
+	cfg, err := LoadFromDir(t.TempDir(), FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.BaseURL != DefaultBaseURL {
+		t.Errorf("expected BaseURL %s, got %s", DefaultBaseURL, cfg.BaseURL)
+	}
+	if cfg.Model != DefaultModel {
+		t.Errorf("expected Model %s, got %s", DefaultModel, cfg.Model)
+	}
+	if cfg.APIKey != DefaultAPIKey {
+		t.Errorf("expected APIKey %s, got %s", DefaultAPIKey, cfg.APIKey)
+	}
+	if cfg.Timeout != DefaultTimeout {
+		t.Errorf("expected Timeout %v, got %v", DefaultTimeout, cfg.Timeout)
+	}
+	if cfg.MaxTurns != DefaultMaxTurns {
+		t.Errorf("expected MaxTurns %d, got %d", DefaultMaxTurns, cfg.MaxTurns)
+	}
+	if cfg.NoLLM || cfg.JSONOutput {
+		t.Errorf("expected NoLLM and JSONOutput to be false by default")
+	}
+}
+
+func TestConfigFileDiscoveryAndPrecedence(t *testing.T) {
+	clearProviderEnv(t)
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	homeCfgDir := filepath.Join(homeDir, ".config", "dendro")
+	if err := os.MkdirAll(homeCfgDir, 0755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	homeCfgPath := filepath.Join(homeCfgDir, "config.json")
+	if err := os.WriteFile(homeCfgPath, []byte(`{"base_url":"http://home.example/v1","model":"home-model"}`), 0644); err != nil {
+		t.Fatalf("write home config failed: %v", err)
+	}
+
+	// Empty workDir should fall back to ~/.config/dendro/config.json.
+	emptyDir := t.TempDir()
+	cfg, err := LoadFromDir(emptyDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir fallback returned error: %v", err)
+	}
+	if cfg.BaseURL != "http://home.example/v1" || cfg.Model != "home-model" || cfg.ConfigPath != homeCfgPath {
+		t.Fatalf("unexpected home config resolution: %+v", cfg)
+	}
+
+	// Local .dendro.json should override ~/.config/dendro/config.json.
+	workDir := t.TempDir()
+	localCfgPath := filepath.Join(workDir, ".dendro.json")
+	content := `{
+		"base_url": "http://example.com/api/",
+		"model": "test-model",
+		"api_key": "test-key",
+		"timeout_seconds": 60,
+		"max_turns": 5
+	}`
+	if err := os.WriteFile(localCfgPath, []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write local config file: %v", err)
+	}
+	cfg, err = LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir local returned error: %v", err)
+	}
+	if cfg.BaseURL != "http://example.com/api" {
+		t.Errorf("expected trimmed BaseURL http://example.com/api, got %s", cfg.BaseURL)
+	}
+	if cfg.Model != "test-model" || cfg.APIKey != "test-key" || cfg.Timeout != 60*time.Second || cfg.MaxTurns != 5 {
+		t.Errorf("unexpected local config values: %+v", cfg)
+	}
+	if cfg.ConfigPath != localCfgPath {
+		t.Errorf("expected ConfigPath %s, got %s", localCfgPath, cfg.ConfigPath)
+	}
+
+	// Explicit --config should override local .dendro.json.
+	explicitPath := filepath.Join(t.TempDir(), "custom.json")
+	if err := os.WriteFile(explicitPath, []byte(`{"base_url":"http://explicit.example/v1"}`), 0644); err != nil {
+		t.Fatalf("write explicit config failed: %v", err)
+	}
+	cfg, err = LoadFromDir(workDir, FlagOverrides{ConfigPath: explicitPath})
+	if err != nil {
+		t.Fatalf("LoadFromDir explicit returned error: %v", err)
+	}
+	if cfg.BaseURL != "http://explicit.example/v1" || cfg.ConfigPath != explicitPath {
+		t.Errorf("expected explicit config to win, got %+v", cfg)
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("HOME", t.TempDir())
+
+	// Missing explicit --config file.
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{ConfigPath: "/nonexistent/path.json"}); err == nil {
+		t.Fatal("expected error for missing explicit config file")
+	}
+
+	// Invalid JSON in explicit --config file.
+	dir := t.TempDir()
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte("{invalid json"), 0644); err != nil {
+		t.Fatalf("failed to write bad config: %v", err)
+	}
+	if _, err := LoadFromDir(dir, FlagOverrides{ConfigPath: badPath}); err == nil {
+		t.Fatal("expected error for invalid json")
+	}
+
+	// Auto-discovered .dendro.json that is a directory (non-ErrNotExist) should surface error.
+	dirAsFile := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirAsFile, ".dendro.json"), 0755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	if _, err := LoadFromDir(dirAsFile, FlagOverrides{}); err == nil {
+		t.Fatal("expected error when .dendro.json is a directory")
+	}
+
+	// Negative timeout_seconds in JSON.
+	negDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(negDir, ".dendro.json"), []byte(`{"timeout_seconds": -5}`), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if _, err := LoadFromDir(negDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for negative timeout_seconds")
+	}
+
+	// Invalid DENDRO_TIMEOUT_SECONDS env var.
+	t.Setenv("DENDRO_TIMEOUT_SECONDS", "abc")
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{}); err == nil {
+		t.Fatal("expected error for non-integer DENDRO_TIMEOUT_SECONDS")
+	}
+	t.Setenv("DENDRO_TIMEOUT_SECONDS", "-10")
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{}); err == nil {
+		t.Fatal("expected error for negative DENDRO_TIMEOUT_SECONDS")
+	}
+	t.Setenv("DENDRO_TIMEOUT_SECONDS", "")
+
+	// Negative CLI flags & slash-only BaseURL.
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{Timeout: -time.Second}); err == nil {
+		t.Fatal("expected error for negative --timeout")
+	}
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{MaxTurns: -1}); err == nil {
+		t.Fatal("expected error for negative --max-turns")
+	}
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{BaseURL: "   "}); err == nil {
+		t.Fatal("expected error for whitespace-only BaseURL")
+	}
+	if _, err := LoadFromDir(t.TempDir(), FlagOverrides{BaseURL: "///"}); err == nil {
+		t.Fatal("expected error for slash-only BaseURL")
+	}
+}
+
+func TestEnvVarPrecedenceAndOpenAIFallback(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+
+	// OPENAI_* fallback when DENDRO_* is unset or empty.
+	t.Setenv("OPENAI_BASE_URL", "http://openai.example/v1/")
+	t.Setenv("OPENAI_MODEL", "openai-model")
+	t.Setenv("OPENAI_API_KEY", "openai-key")
+	t.Setenv("DENDRO_BASE_URL", "")
+
+	cfg, err := LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.BaseURL != "http://openai.example/v1" || cfg.Model != "openai-model" || cfg.APIKey != "openai-key" {
+		t.Errorf("expected OPENAI_* fallback, got %+v", cfg)
+	}
+
+	// DENDRO_* overrides OPENAI_*.
+	t.Setenv("DENDRO_BASE_URL", "http://dendro.example/v1")
+	t.Setenv("DENDRO_MODEL", "dendro-model")
+	t.Setenv("DENDRO_API_KEY", "dendro-key")
+	t.Setenv("DENDRO_TIMEOUT_SECONDS", "45")
+	t.Setenv("DENDRO_MAX_TURNS", "10")
+
+	cfg, err = LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.BaseURL != "http://dendro.example/v1" || cfg.Model != "dendro-model" || cfg.APIKey != "dendro-key" || cfg.Timeout != 45*time.Second || cfg.MaxTurns != 10 {
+		t.Errorf("expected DENDRO_* precedence, got %+v", cfg)
+	}
+}
+
+func TestBindFlagsAndCLIFlagPrecedence(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DENDRO_BASE_URL", "http://env.example/v1")
+	t.Setenv("DENDRO_MODEL", "env-model")
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".dendro.json"), []byte(`{"base_url":"http://config.example/v1"}`), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	customCfg := filepath.Join(dir, "explicit.json")
+	if err := os.WriteFile(customCfg, []byte(`{"api_key":"explicit-key"}`), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	var opts FlagOverrides
+	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
+	BindFlags(fs, &opts)
+	err := fs.Parse([]string{
+		"--config", customCfg,
+		"--base-url", "http://flag.example/v1/",
+		"--model", "flag-model",
+		"--api-key", "flag-key",
+		"--timeout", "90s",
+		"--max-turns", "25",
+		"--no-llm",
+		"--json",
+	})
+	if err != nil {
+		t.Fatalf("flag parse failed: %v", err)
+	}
+
+	cfg, err := LoadFromDir(dir, opts)
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.BaseURL != "http://flag.example/v1" ||
+		cfg.Model != "flag-model" ||
+		cfg.APIKey != "flag-key" ||
+		cfg.Timeout != 90*time.Second ||
+		cfg.MaxTurns != 25 ||
+		!cfg.NoLLM ||
+		!cfg.JSONOutput ||
+		cfg.ConfigPath != customCfg {
+		t.Errorf("unexpected CLI flag resolution: %+v", cfg)
+	}
+}
+
+func TestAPIKeyRedaction(t *testing.T) {
+	cfg := Config{
+		BaseURL: DefaultBaseURL,
+		Model:   DefaultModel,
+		APIKey:  "super-secret-token",
+	}
+	if strings.Contains(cfg.String(), "super-secret-token") {
+		t.Errorf("String() leaked APIKey: %s", cfg.String())
+	}
+	if strings.Contains(cfg.LogValue().String(), "super-secret-token") {
+		t.Errorf("LogValue() leaked APIKey: %s", cfg.LogValue().String())
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if strings.Contains(string(raw), "super-secret-token") {
+		t.Errorf("json.Marshal leaked APIKey: %s", string(raw))
+	}
+}
