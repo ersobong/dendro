@@ -322,3 +322,153 @@ func TestLargeFileScale100K(t *testing.T) {
 		t.Errorf("query took longer than 5s")
 	}
 }
+func TestReservoirSamplingNoTrailingNewlineMultiFile(t *testing.T) {
+	dir := t.TempDir()
+	// create 3 files with no trailing newline
+	for i, name := range []string{"f1.txt", "f2.txt", "f3.txt"} {
+		path := filepath.Join(dir, name)
+		data := []byte(fmt.Sprintf("line%d", i+1))
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatalf("failed to write %s: %v", path, err)
+		}
+	}
+	s, err := Open(dir, StoreOptions{MaxSamples: 2})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+	if len(s.Entries()) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(s.Entries()))
+	}
+	if len(s.Samples()) != 2 {
+		t.Fatalf("expected 2 samples, got %d", len(s.Samples()))
+	}
+}
+
+func TestClosedStoreErrors(t *testing.T) {
+	dir := t.TempDir()
+	path := writeJSONLFile(t, dir, "sample.jsonl", []map[string]interface{}{{"timestamp": time.Now().Format(time.RFC3339Nano), "severity": "info", "service": "svc", "host": "host", "level": "info", "message": "msg"}})
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	entry := s.Entries()[0]
+	rel := s.Files()[0].RelPath
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if _, err := s.ReadRawLine(entry); err == nil {
+		t.Errorf("expected error from ReadRawLine after close")
+	}
+	if _, err := s.ReadRecord(entry); err == nil {
+		t.Errorf("expected error from ReadRecord after close")
+	}
+	if _, err := s.Query(QueryFilter{}); err == nil {
+		t.Errorf("expected error from Query after close")
+	}
+	if _, err := s.Aggregate(AggregateRequest{GroupBy: "severity"}); err == nil {
+		t.Errorf("expected error from Aggregate after close")
+	}
+	if _, err := s.GetContext(ContextRequest{File: rel, LineNum: 1}); err == nil {
+		t.Errorf("expected error from GetContext after close")
+	}
+}
+
+func TestContinuationSamplesAndFilesClone(t *testing.T) {
+	dir := t.TempDir()
+	writeMultilineFile(t, dir, "stack.txt")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+	samples := s.Samples()
+	if len(samples) != 2 {
+		t.Fatalf("expected 2 samples, got %d", len(samples))
+	}
+	if !samples[1].Record.IsContinuation {
+		t.Errorf("second sample should be continuation")
+	}
+	if !samples[1].Record.HasTimestamp {
+		t.Errorf("second sample should have timestamp")
+	}
+	if samples[1].Record.Severity != parser.SeverityError {
+		t.Errorf("second sample severity expected Error, got %v", samples[1].Record.Severity)
+	}
+	if !samples[1].Record.Timestamp.Equal(samples[0].Record.Timestamp) {
+		t.Errorf("continuation timestamp mismatch")
+	}
+	// mutate original file overview
+	s.Files()[0].SeverityCounts[parser.SeverityError] = 999
+	if s.Files()[0].SeverityCounts[parser.SeverityError] != 2 {
+		t.Errorf("severity count should remain 2 after mutation, got %d", s.Files()[0].SeverityCounts[parser.SeverityError])
+	}
+}
+
+func BenchmarkQuery100K(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "large.jsonl")
+	var buf bytes.Buffer
+	baseTime := time.Date(2025, 5, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 100000; i++ {
+		rec := map[string]interface{}{
+			"timestamp": baseTime.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+			"severity":  "info",
+			"service":   fmt.Sprintf("svc%d", i%10),
+			"host":      fmt.Sprintf("host%d", i%5),
+			"level":     "info",
+			"message":   fmt.Sprintf("ok %d", i),
+		}
+		if i%10000 == 0 {
+			rec["severity"] = "error"
+			rec["level"] = "error"
+			rec["message"] = "needle fail"
+		}
+		data, err := json.Marshal(rec)
+		if err != nil {
+			b.Fatalf("marshal error: %v", err)
+		}
+		buf.Write(data)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		b.Fatalf("failed to write large JSONL file: %v", err)
+	}
+	s, err := Open(path, StoreOptions{MaxSamples: 500})
+	if err != nil {
+		b.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		qr, err := s.Query(QueryFilter{Severities: []parser.Severity{parser.SeverityError}, QuerySubstring: "needle"})
+		if err != nil {
+			b.Fatalf("Query failed: %v", err)
+		}
+		if qr.TotalMatches != 10 {
+			b.Fatalf("expected 10 matches, got %d", qr.TotalMatches)
+		}
+	}
+}
+func TestReadRecordRFC3164RolloverModTime(t *testing.T) {
+	dir := t.TempDir()
+	p := writeSyslogRFC3164File(t, dir, "auth.log", []string{"Dec 31 23:59:59 myhost sshd[1]: rollover"})
+	modTime := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(p)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	rec, err := s.ReadRecord(s.Entries()[0])
+	if err != nil {
+		t.Fatalf("ReadRecord: %v", err)
+	}
+	if !rec.Record.HasTimestamp || rec.Record.Timestamp.Year() != 2025 {
+		t.Fatalf("Expected timestamp year 2025 got %v", rec.Record.Timestamp)
+	}
+}

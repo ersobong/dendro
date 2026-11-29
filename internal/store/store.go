@@ -73,6 +73,15 @@ func (s *Store) Files() []FileOverview {
 	defer s.mu.RUnlock()
 	out := make([]FileOverview, len(s.fileOverviews))
 	copy(out, s.fileOverviews)
+	for i, ov := range out {
+		if ov.SeverityCounts != nil {
+			cloned := make(map[parser.Severity]int, len(ov.SeverityCounts))
+			for k, v := range ov.SeverityCounts {
+				cloned[k] = v
+			}
+			out[i].SeverityCounts = cloned
+		}
+	}
 	return out
 }
 
@@ -103,6 +112,9 @@ func (s *Store) Close() error {
 	}
 	var errs []error
 	for _, f := range s.files {
+		if f == nil {
+			continue
+		}
 		if err := f.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -130,6 +142,7 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		return nil, err
 	}
 
+	// Discover files.
 	type discoveredFile struct {
 		path    string
 		relPath string
@@ -181,9 +194,14 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 
 	sort.Slice(discovered, func(i, j int) bool { return discovered[i].path < discovered[j].path })
 
-	s := &Store{fileOverviews: make([]FileOverview, len(discovered)), entries: []CompactEntry{}}
-	s.files = make([]*os.File, len(discovered))
-	s.modTimes = make([]time.Time, len(discovered))
+	// Initialize store.
+	store := &Store{
+		fileOverviews: make([]FileOverview, len(discovered)),
+		entries:       []CompactEntry{},
+		samples:       []LogRecord{},
+	}
+	store.files = make([]*os.File, len(discovered))
+	store.modTimes = make([]time.Time, len(discovered))
 
 	rnd := rand.New(rand.NewSource(42))
 	headKeep := opt.MaxSamples / 4
@@ -193,13 +211,13 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 	for idx, df := range discovered {
 		f, err := os.Open(df.path)
 		if err != nil {
-			s.Close()
+			store.Close()
 			return nil, err
 		}
-		s.files[idx] = f
-		s.modTimes[idx] = df.info.ModTime()
+		store.files[idx] = f
+		store.modTimes[idx] = df.info.ModTime()
 		overview := FileOverview{FileID: uint16(idx), Path: df.path, RelPath: df.relPath, SeverityCounts: map[parser.Severity]int{}}
-		s.fileOverviews[idx] = overview
+		store.fileOverviews[idx] = overview
 
 		reader := bufio.NewReaderSize(f, 64*1024)
 		var frag []byte
@@ -212,6 +230,7 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		layoutCounts := map[string]int{}
 		allFormatCounts := map[string]int{}
 		p := parser.NewParser(df.info.ModTime().UTC())
+
 		for {
 			part, err := reader.ReadSlice('\n')
 			if err == bufio.ErrBufferFull {
@@ -221,13 +240,15 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 			line := append(frag, part...)
 			frag = frag[:0]
 			if err != nil && err != io.EOF {
-				s.Close()
+				store.Close()
 				return nil, err
 			}
 
 			if err == io.EOF && len(line) == 0 {
 				break
 			}
+			totalLines++
+
 			rawLen := len(line)
 			if len(line) > 0 && line[len(line)-1] == '\n' {
 				line = line[:len(line)-1]
@@ -235,15 +256,35 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 			if len(line) > 0 && line[len(line)-1] == '\r' {
 				line = line[:len(line)-1]
 			}
+
+			if lineNum == math.MaxUint32 {
+				store.Close()
+				return nil, fmt.Errorf("line number overflow")
+			}
 			lineNum++
+
+			if uint64(len(line)) > math.MaxUint32 {
+				store.Close()
+				return nil, fmt.Errorf("line length overflow")
+			}
+
 			offsetBefore := offset
 			offset += int64(rawLen)
 
 			rec := p.ParseLine(string(line))
 			entry := CompactEntry{FileID: uint16(idx), LineNum: lineNum, ByteOffset: offsetBefore, ByteLen: uint32(len(line)), IsContinuation: rec.IsContinuation}
+
 			if rec.IsContinuation && hasPrevInFile {
 				entry.TimestampNano = lastTimestampNano
 				entry.Severity = lastSeverity
+				// enrich rec
+				if entry.TimestampNano != 0 && !rec.HasTimestamp {
+					rec.Timestamp = time.Unix(0, entry.TimestampNano).UTC()
+					rec.HasTimestamp = true
+				}
+				if rec.Severity == parser.SeverityUnknown && entry.Severity != "" {
+					rec.Severity = entry.Severity
+				}
 			} else {
 				if rec.HasTimestamp {
 					entry.TimestampNano = rec.Timestamp.UTC().UnixNano()
@@ -258,10 +299,11 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 				lastSeverity = entry.Severity
 			}
 
-			s.entries = append(s.entries, entry)
+			store.entries = append(store.entries, entry)
 
 			overview.LineCount++
 			overview.SeverityCounts[entry.Severity]++
+
 			if rec.HasTimestamp {
 				ts := rec.Timestamp.UTC()
 				if overview.MinTimestamp.IsZero() || ts.Before(overview.MinTimestamp) {
@@ -278,33 +320,33 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 					formatCounts[rec.Format]++
 				}
 			}
+
 			if !rec.IsContinuation && rec.TimestampLayout != "" {
 				layoutCounts[rec.TimestampLayout]++
 			}
 
 			// Sampling
-			if len(s.samples) < opt.MaxSamples {
-				s.samples = append(s.samples, LogRecord{FileID: uint16(idx), FilePath: df.path, RelPath: df.relPath, LineNum: lineNum, RawLine: string(line), Record: rec})
+			if len(store.samples) < opt.MaxSamples {
+				store.samples = append(store.samples, LogRecord{FileID: uint16(idx), FilePath: df.path, RelPath: df.relPath, LineNum: lineNum, RawLine: string(line), Record: rec})
 			} else if tailCap > 0 {
 				tailSeen := totalLines - headKeep
 				r := rnd.Intn(tailSeen)
 				if r < tailCap {
-					s.samples[headKeep+r] = LogRecord{FileID: uint16(idx), FilePath: df.path, RelPath: df.relPath, LineNum: lineNum, RawLine: string(line), Record: rec}
+					store.samples[headKeep+r] = LogRecord{FileID: uint16(idx), FilePath: df.path, RelPath: df.relPath, LineNum: lineNum, RawLine: string(line), Record: rec}
 				}
 			}
 
 			if err == io.EOF {
 				break
 			}
-			totalLines++
 		}
 
 		overview.Format = dominantKey(formatCounts, allFormatCounts)
 		overview.TimestampLayout = dominantKey(layoutCounts, nil)
-		s.fileOverviews[idx] = overview
+		store.fileOverviews[idx] = overview
 	}
 
-	return s, nil
+	return store, nil
 }
 
 // ReadRawLine reads the raw line for a CompactEntry.
@@ -321,7 +363,10 @@ func (s *Store) ReadRawLine(entry CompactEntry) (string, error) {
 	if entry.ByteLen == 0 {
 		return "", nil
 	}
-	buf := make([]byte, entry.ByteLen)
+	if uint64(entry.ByteLen) > math.MaxInt32 {
+		return "", fmt.Errorf("line byte length %d exceeds max", entry.ByteLen)
+	}
+	buf := make([]byte, int(entry.ByteLen))
 	n, err := f.ReadAt(buf, entry.ByteOffset)
 	if err != nil && err != io.EOF {
 		return "", err
@@ -349,14 +394,7 @@ func (s *Store) ReadRecord(entry CompactEntry) (LogRecord, error) {
 			rec.Severity = entry.Severity
 		}
 	}
-	return LogRecord{
-		FileID:   entry.FileID,
-		FilePath: s.fileOverviews[entry.FileID].Path,
-		RelPath:  s.fileOverviews[entry.FileID].RelPath,
-		LineNum:  entry.LineNum,
-		RawLine:  raw,
-		Record:   rec,
-	}, nil
+	return LogRecord{FileID: entry.FileID, FilePath: s.fileOverviews[entry.FileID].Path, RelPath: s.fileOverviews[entry.FileID].RelPath, LineNum: entry.LineNum, RawLine: raw, Record: rec}, nil
 }
 
 // dominantKey returns the key with highest count, tie-breaking lexicographically.
