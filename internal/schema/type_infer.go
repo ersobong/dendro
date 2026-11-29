@@ -2,6 +2,7 @@ package schema
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"regexp"
 	"strconv"
@@ -91,8 +92,8 @@ func inferFieldType(key string, values []string, distinctCount int) string {
 		return "integer"
 	}
 	if allMatch(func(v string) bool {
-		_, err := strconv.ParseFloat(v, 64)
-		return err == nil
+		f, err := strconv.ParseFloat(v, 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	}) {
 		return "float"
 	}
@@ -113,8 +114,10 @@ func heuristicGuess(key, inferredType string) (string, string, string, string) {
 		return "Authenticated user or account identifier", "user_identifier", "high", "Matched user identifier key name"
 	case inferredType == "ip_address" || strings.Contains(lk, "remote_addr") || strings.Contains(lk, "upstream_addr") || strings.Contains(lk, "client_ip") || lk == "ip":
 		return "Client or upstream network IP/endpoint address", "network_endpoint", "high", "Matched network address key or IP pattern"
-	case inferredType == "http_status" || strings.Contains(lk, "status_code") || lk == "status":
+	case inferredType == "http_status" || strings.Contains(lk, "status_code") || strings.Contains(lk, "http.status") || (lk == "status" && inferredType == "integer"):
 		return "HTTP response status code", "http_status", "high", "Matched status key and HTTP status code range"
+	case lk == "status":
+		return "Operation or record status indicator", "status_indicator", "medium", "Matched status key with non-numeric values"
 	case lk == "method" || strings.Contains(lk, "http.request.method") || strings.Contains(lk, "http_method"):
 		return "HTTP request verb/method", "http_method", "high", "Matched HTTP method key name"
 	case inferredType == "url" || inferredType == "path" || lk == "path" || lk == "uri" || lk == "url" || lk == "endpoint":

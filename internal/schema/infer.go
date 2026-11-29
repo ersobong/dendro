@@ -57,10 +57,7 @@ func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.Log
 		limit = 8
 	}
 	for i := 0; i < limit; i++ {
-		line := strings.TrimSpace(samples[i].RawLine)
-		if len(line) > 240 {
-			line = line[:237] + "..."
-		}
+		line := truncateSample(strings.TrimSpace(samples[i].RawLine), 240)
 		if line != "" {
 			sampleLines = append(sampleLines, fmt.Sprintf("[%s:%d] %s", samples[i].RelPath, samples[i].LineNum, line))
 		}
@@ -68,7 +65,7 @@ func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.Log
 
 	prompt := fmt.Sprintf(
 		"Analyze these dynamic log fields and sample log lines. Return ONLY valid JSON mapping each field name to "+
-			"{\"inferred_meaning\": string, \"semantic_type\": string, \"confidence\": \"high\"|\"medium\"|\"low\", \"evidence\": string}.\n\n"+"Dynamic fields:\n%s\n\nSample log lines:\n%s",
+			"{\"inferred_meaning\": string, \"semantic_type\": string, \"confidence\": \"high\"|\"medium\"|\"low\", \"evidence\": string}.\n\n"+"\nDynamic fields:\n%s\n\nSample log lines:\n%s",
 		string(fieldsJSON),
 		strings.Join(sampleLines, "\n"),
 	)
@@ -87,8 +84,9 @@ func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.Log
 		return report, err
 	}
 
-	rawJSON, err := extractJSONObject(resp.Choices[0].Message.Content)
-	if err != nil {
+	rawJSON, ok := extractJSONObject(resp.Choices[0].Message.Content)
+	if !ok {
+		err = errors.New("no valid JSON object found in LLM response")
 		report.LLMEnriched = false
 		report.LLMError = err.Error()
 		return report, err
@@ -101,24 +99,39 @@ func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.Log
 		return report, err
 	}
 
+	enrichedCount := 0
 	for i := range report.DynamicFields {
-		g, ok := guesses[report.DynamicFields[i].Name]
-		if !ok {
+		g, exists := guesses[report.DynamicFields[i].Name]
+		if !exists {
 			continue
 		}
-		if strings.TrimSpace(g.InferredMeaning) != "" {
-			report.DynamicFields[i].InferredMeaning = strings.TrimSpace(g.InferredMeaning)
+		hasUpdate := false
+		if m := strings.TrimSpace(g.InferredMeaning); m != "" {
+			report.DynamicFields[i].InferredMeaning = m
+			hasUpdate = true
 		}
-		if strings.TrimSpace(g.SemanticType) != "" {
-			report.DynamicFields[i].SemanticType = strings.TrimSpace(g.SemanticType)
+		if st := strings.TrimSpace(g.SemanticType); st != "" {
+			report.DynamicFields[i].SemanticType = st
+			hasUpdate = true
 		}
 		if conf := normalizeConfidence(g.Confidence); conf != "" {
 			report.DynamicFields[i].Confidence = conf
+			hasUpdate = true
 		}
-		if strings.TrimSpace(g.Evidence) != "" {
-			report.DynamicFields[i].Evidence = strings.TrimSpace(g.Evidence)
+		if ev := strings.TrimSpace(g.Evidence); ev != "" {
+			report.DynamicFields[i].Evidence = ev
+			hasUpdate = true
 		}
-		report.DynamicFields[i].InferredBy = "llm"
+		if hasUpdate {
+			report.DynamicFields[i].InferredBy = "llm"
+			enrichedCount++
+		}
+	}
+	if enrichedCount == 0 {
+		err = errors.New("llm response did not enrich any dynamic fields")
+		report.LLMEnriched = false
+		report.LLMError = err.Error()
+		return report, err
 	}
 	report.LLMEnriched = true
 	report.LLMError = ""
@@ -134,24 +147,53 @@ func normalizeConfidence(c string) string {
 	}
 }
 
-func extractJSONObject(content string) (string, error) {
-	trimmed := strings.TrimSpace(content)
-	if strings.Contains(trimmed, "```") {
-		startFence := strings.Index(trimmed, "```")
-		rest := trimmed[startFence+3:]
-		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-			rest = rest[nl+1:]
+func decodeFirstJSONObject(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || len(m) == 0 {
+		return "", false
+	}
+	end := int(dec.InputOffset())
+	if end <= 0 || end > len(trimmed) {
+		return "", false
+	}
+	return strings.TrimSpace(trimmed[:end]), true
+}
+
+func extractJSONObject(content string) (string, bool) {
+	rest := content
+	for {
+		openIdx := strings.Index(rest, "```")
+		if openIdx < 0 {
+			break
 		}
-		if endFence := strings.Index(rest, "```"); endFence >= 0 {
-			trimmed = strings.TrimSpace(rest[:endFence])
+		afterOpen := rest[openIdx+3:]
+		closeIdx := strings.Index(afterOpen, "```")
+		if closeIdx < 0 {
+			break
+		}
+		block := afterOpen[:closeIdx]
+		if nl := strings.IndexByte(block, '\n'); nl >= 0 {
+			block = block[nl+1:]
+		}
+		if obj, ok := decodeFirstJSONObject(block); ok {
+			return obj, true
+		}
+		rest = afterOpen[closeIdx+3:]
+	}
+
+	for i := 0; i < len(content); i++ {
+		if content[i] == '{' {
+			if obj, ok := decodeFirstJSONObject(content[i:]); ok {
+				return obj, true
+			}
 		}
 	}
-	start := strings.IndexByte(trimmed, '{')
-	end := strings.LastIndexByte(trimmed, '}')
-	if start < 0 || end <= start {
-		return "", errors.New("no JSON object found in LLM response")
-	}
-	return trimmed[start : end+1], nil
+	return "", false
 }
 
 func parseLLMGuesses(raw string) (map[string]llmFieldGuess, error) {

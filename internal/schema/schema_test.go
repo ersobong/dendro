@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"dendro/internal/config"
 	"dendro/internal/llm"
+	"dendro/internal/parser"
 	"dendro/internal/store"
 )
 
@@ -180,4 +182,118 @@ func TestEnrichWithLLM_Fallback(t *testing.T) {
 			t.Fatalf("expected nil error for empty dynamic fields, got out=%+v err=%v", out2, err2)
 		}
 	})
+}
+
+func TestProfileNilEmptyAndTypesEdgeCases(t *testing.T) {
+	nilRep := ProfileStore(nil)
+	if nilRep.TotalLines != 0 || nilRep.SampledLines != 0 || nilRep.Formats == nil || nilRep.CanonicalFields == nil || nilRep.DynamicFields == nil {
+		t.Fatalf("unexpected ProfileStore(nil) report: %+v", nilRep)
+	}
+	emptyRep := ProfileRecords(nil, store.OverviewReport{})
+	if emptyRep.TotalLines != 0 || emptyRep.SampledLines != 0 || len(emptyRep.CanonicalFields) != 0 || len(emptyRep.DynamicFields) != 0 {
+		t.Fatalf("unexpected ProfileRecords(nil): %+v", emptyRep)
+	}
+
+	prefix := strings.Repeat("a", 78)
+	records := []store.LogRecord{
+		{Record: makeParsedRecord("jsonl", map[string]any{
+			"long_id": prefix + "01", "flag": true, "ratio": 1.25, "nan_str": "NaN", "inf_str": "Inf",
+			"created_at": "2025-05-01T10:00:00Z", "ipv6": "2001:db8::1", "status": "ok",
+		})},
+		{Record: makeParsedRecord("jsonl", map[string]any{
+			"long_id": prefix + "02", "flag": false, "ratio": 2.5, "nan_str": "nan", "inf_str": "-Inf",
+			"created_at": "2025-05-01T10:00:01Z", "ipv6": "::1", "status": "degraded",
+		})},
+		{Record: makeParsedRecord("jsonl", map[string]any{
+			"long_id": prefix + "03", "flag": true, "ratio": 3.75, "nan_str": "1.0", "inf_str": "2.0",
+			"created_at": "2025-05-01T10:00:02Z", "ipv6": "fe80::1", "status": "ok",
+		})},
+	}
+
+	rep := ProfileRecords(records, store.OverviewReport{})
+	longField, ok := findField(rep.DynamicFields, "long_id")
+	if !ok || longField.DistinctCount != 3 || longField.InferredType != "string" {
+		t.Fatalf("long_id expected distinct=3 type=string, got %+v", longField)
+	}
+	for _, sv := range longField.SampleValues {
+		if len([]rune(sv)) > 80 {
+			t.Errorf("sample value exceeded 80 runes: %d", len([]rune(sv)))
+		}
+	}
+
+	expectations := []struct {
+		name, typ, sem, conf string
+	}{
+		{"flag", "boolean", "boolean", "low"},
+		{"ratio", "float", "float", "low"},
+		{"nan_str", "string", "string", "low"},
+		{"inf_str", "string", "string", "low"},
+		{"created_at", "timestamp", "timestamp", "low"},
+		{"ipv6", "ip_address", "network_endpoint", "high"},
+		{"status", "enum", "status_indicator", "medium"},
+	}
+	for _, tc := range expectations {
+		f, ok := findField(rep.DynamicFields, tc.name)
+		if !ok {
+			t.Errorf("missing field %s", tc.name)
+			continue
+		}
+		if f.InferredType != tc.typ || f.SemanticType != tc.sem || f.Confidence != tc.conf {
+			t.Errorf("field %s got (type=%s sem=%s conf=%s), want (%s %s %s)", tc.name, f.InferredType, f.SemanticType, f.Confidence, tc.typ, tc.sem, tc.conf)
+		}
+	}
+}
+
+func TestEnrichWithLLM_WrapperNoisyProseAndEmptyMatches(t *testing.T) {
+	base := SchemaReport{
+		DynamicFields: []FieldProfile{
+			{Name: "x_trace_id", Category: "dynamic", InferredType: "uuid", InferredMeaning: "baseline", SemanticType: "correlation_id", Confidence: "high", InferredBy: "deterministic"},
+		},
+	}
+
+	t.Run("wrapped_fields_with_noisy_prose_and_prior_fence", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			content := "Note {unrelated prose}:\n```text\nsome {non-json} fence\n```\nHere is the JSON:\n```json\n" +
+				`{"fields":{"x_trace_id":{"inferred_meaning":"Wrapped trace ID","semantic_type":"trace_id","confidence":"high","evidence":"Wrapped format"}}}` +
+				"\n```"
+			fmt.Fprintf(w, `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, content)
+		}))
+		defer srv.Close()
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+		out, err := EnrichWithLLM(context.Background(), base, nil, client)
+		if err != nil || !out.LLMEnriched {
+			t.Fatalf("expected wrapped enrichment success, got out=%+v err=%v", out, err)
+		}
+		if f, _ := findField(out.DynamicFields, "x_trace_id"); f.InferredBy != "llm" || f.InferredMeaning != "Wrapped trace ID" {
+			t.Errorf("unexpected field after wrapped enrichment: %+v", f)
+		}
+	})
+
+	t.Run("unmatched_keys_or_empty_inner_object", func(t *testing.T) {
+		for _, payload := range []string{
+			`{"other_field":{"inferred_meaning":"ignored","semantic_type":"other","confidence":"high","evidence":"none"}}`,
+			`{}`,
+			`{"x_trace_id":{}}`,
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, payload)
+			}))
+			client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+			out, err := EnrichWithLLM(context.Background(), base, nil, client)
+			srv.Close()
+			if err == nil || out.LLMEnriched || out.LLMError == "" {
+				t.Errorf("payload %s expected error and LLMEnriched=false, got out=%+v err=%v", payload, out, err)
+			}
+			if out.DynamicFields[0].InferredBy != "deterministic" || out.DynamicFields[0].InferredMeaning != "baseline" {
+				t.Errorf("payload %s mutated deterministic baseline: %+v", payload, out.DynamicFields[0])
+			}
+		}
+	})
+}
+
+func makeParsedRecord(format string, fields map[string]any) parser.ParsedRecord {
+	return parser.ParsedRecord{Format: format, Fields: fields}
 }

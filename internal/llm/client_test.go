@@ -240,3 +240,40 @@ func TestChatCompletion(t *testing.T) {
 		}
 	})
 }
+
+func TestClientEdgeCases(t *testing.T) {
+	t.Run("empty_choices", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"c1","model":"m","choices":[]}`)
+		}))
+		defer srv.Close()
+		client := NewClient(config.Config{BaseURL: srv.URL, Model: "m"})
+		_, err := client.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "hi"}}})
+		if err == nil || !strings.Contains(err.Error(), "empty choices") {
+			t.Fatalf("expected empty choices error, got %v", err)
+		}
+	})
+
+	t.Run("check_health_invalid_json_and_default_model", func(t *testing.T) {
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{not-json`)
+		}))
+		defer badSrv.Close()
+		badClient := NewClient(config.Config{BaseURL: badSrv.URL})
+		status, err := badClient.CheckHealth(context.Background())
+		if err == nil || status.Online || status.ConfiguredModel != config.DefaultModel {
+			t.Fatalf("expected error, offline status, and default model, got status=%+v err=%v", status, err)
+		}
+
+		okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"data":[{"id":%q}]}`, config.DefaultModel)
+		}))
+		defer okSrv.Close()
+		okClient := NewClient(config.Config{BaseURL: okSrv.URL})
+		status2, err2 := okClient.CheckHealth(context.Background())
+		if err2 != nil || !status2.Online || !status2.ConfiguredModelPresent || status2.ConfiguredModel != config.DefaultModel {
+			t.Fatalf("expected default model health success, got status=%+v err=%v", status2, err2)
+		}
+	})
+}

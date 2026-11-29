@@ -13,6 +13,8 @@ import (
 	"dendro/internal/config"
 )
 
+const maxResponseBytes = 10 << 20
+
 // Message represents a chat message.
 type Message struct {
 	Role       string     `json:"role"`
@@ -97,7 +99,6 @@ type Client struct {
 
 // NewClient creates a new LLM client.
 func NewClient(cfg config.Config) *Client {
-	// Normalize BaseURL
 	baseURL := strings.TrimSpace(cfg.BaseURL)
 	baseURL = strings.TrimRight(baseURL, "/")
 	if baseURL == "" {
@@ -105,7 +106,10 @@ func NewClient(cfg config.Config) *Client {
 	}
 	cfg.BaseURL = baseURL
 
-	// Normalize Timeout
+	if strings.TrimSpace(cfg.Model) == "" {
+		cfg.Model = config.DefaultModel
+	}
+
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = config.DefaultTimeout
@@ -138,20 +142,28 @@ func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		status.Online = false
 		status.Error = err.Error()
 		return status, err
 	}
+	if len(body) > maxResponseBytes {
+		status.Online = false
+		status.Error = "response body exceeds 10 MiB limit"
+		return status, errors.New(status.Error)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 200 {
+			snippet = snippet[:200] + "..."
+		}
 		status.Online = false
-		status.Error = fmt.Sprintf("status %d: %s", resp.StatusCode, string(body))
+		status.Error = fmt.Sprintf("status %d: %s", resp.StatusCode, snippet)
 		return status, fmt.Errorf("health check failed: %s", status.Error)
 	}
 
-	// Parse models list
 	var m struct {
 		Data []struct {
 			ID string `json:"id"`
@@ -178,7 +190,7 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatRespo
 	if len(req.Messages) == 0 {
 		return respChat, errors.New("no messages provided")
 	}
-	if req.Model == "" {
+	if strings.TrimSpace(req.Model) == "" {
 		if c.cfg.Model != "" {
 			req.Model = c.cfg.Model
 		} else {
@@ -206,13 +218,16 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatRespo
 	}
 	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(httpResp.Body, 10<<20))
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes+1))
 	if err != nil {
 		return respChat, err
 	}
+	if len(body) > maxResponseBytes {
+		return respChat, errors.New("response body exceeds 10 MiB limit")
+	}
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		snippet := string(body)
+		snippet := strings.TrimSpace(string(body))
 		if len(snippet) > 200 {
 			snippet = snippet[:200] + "..."
 		}

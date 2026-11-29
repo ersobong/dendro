@@ -10,10 +10,17 @@ import (
 )
 
 func truncateSample(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }
 
 func allDigits(s string) bool {
@@ -36,6 +43,9 @@ func topSamples(distinct map[string]struct{}, limit int) []string {
 	sort.Strings(vals)
 	if len(vals) > limit {
 		vals = vals[:limit]
+	}
+	for i := range vals {
+		vals[i] = truncateSample(vals[i], 80)
 	}
 	return vals
 }
@@ -97,7 +107,7 @@ func profileCanonicalFields(records []store.LogRecord) []FieldProfile {
 			if sp.name == "pid" && !allDigits(v) {
 				pidAllInt = false
 			}
-			distinct[truncateSample(v, 80)] = struct{}{}
+			distinct[v] = struct{}{}
 			if rec.Record.Format != "" {
 				sources[rec.Record.Format] = struct{}{}
 			}
@@ -153,7 +163,7 @@ func profileDynamicFields(records []store.LogRecord) []FieldProfile {
 			a.count++
 			s := fmt.Sprint(v)
 			a.values = append(a.values, s)
-			a.distinct[truncateSample(s, 80)] = struct{}{}
+			a.distinct[s] = struct{}{}
 			if rec.Record.Format != "" {
 				a.sources[rec.Record.Format] = struct{}{}
 			}
