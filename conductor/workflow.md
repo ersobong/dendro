@@ -11,7 +11,7 @@ This project follows **Conductor Spec-Driven Development (SDD)**. All product re
 2. **Keep Plans Living**:
    - As tasks and phases are completed during implementation, check off `[x]` items in the track's `plan.md` and update track status in `conductor/tracks.md`.
 3. **Deterministic & Verified Execution**:
-   - Verify all packages and changes locally with `go test -race ./...` (or `go test -v ./...` where CGO is unavailable) and `go vet ./...`.
+   - Verify all packages and changes locally with `gofmt -s -w .` (`test -z "$(gofmt -s -l .)"`), `go test -race ./...` (or `go test -v ./...` where CGO is unavailable), and `go vet ./...`.
 4. **Pull-Request-First Git Workflow**:
    - Never push commits directly to `main`/`master` on remote repositories. Use descriptive feature branches (`feat/<slug>` or `fix/<slug>`) and open Pull Requests via `gh pr create`.
    - All commit messages and Pull Request descriptions must be written for a technical manager audience (explaining business/engineering context, key deliverables, configuration/security hygiene, and verification results clearly without terse developer shorthand).
@@ -32,6 +32,7 @@ Each track directory contains a `plan.md` broken into sequential **Checkpoints /
 
 ### Phase 3: Verification & Sign-off
 Before marking a track complete (`[x]` in `conductor/tracks.md`):
+- Code formatting passes: `test -z "$(gofmt -s -l .)"`
 - All unit and integration tests pass: `go test -race ./...`
 - Static analysis passes: `go vet ./...`
 - Binary builds cleanly: `go build ./cmd/dendro`
