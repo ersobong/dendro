@@ -1,0 +1,324 @@
+package store
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"dendro/internal/parser"
+)
+
+// Helper to write a simple text file with given lines.
+func writeTextFile(t *testing.T, dir, name string, lines []string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	data := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatalf("failed to write text file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to write a JSONL file with given records.
+func writeJSONLFile(t *testing.T, dir, name string, records []map[string]interface{}) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	var buf bytes.Buffer
+	for _, rec := range records {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("failed to marshal record: %v", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("failed to write JSONL file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to write a simple syslog RFC5424 file.
+func writeSyslogRFC5424File(t *testing.T, dir, name string, lines []string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	data := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatalf("failed to write syslog RFC5424 file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to write a simple syslog RFC3164 file.
+func writeSyslogRFC3164File(t *testing.T, dir, name string, lines []string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	data := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatalf("failed to write syslog RFC3164 file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to write a binary file containing a NUL byte.
+func writeBinaryFile(t *testing.T, dir, name string, content []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatalf("failed to write binary file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to write a file with mixed line endings, a long line, and a line without trailing newline.
+func writeLineEndingsFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	longLine := strings.Repeat("x", 85*1024)
+	data := []byte("line1\r\n")
+	data = append(data, []byte("line2\n")...)
+	data = append(data, []byte(longLine)...)
+	data = append(data, []byte("\n")...)
+	data = append(data, []byte("lastline")...)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("failed to write line endings file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to write a multiline stack trace file.
+func writeMultilineFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	data := []byte("2025-05-01T10:00:00Z ERROR boom\n\tat pkg.Fn(file.go:10)\n")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("failed to write multiline file %s: %v", path, err)
+	}
+	return path
+}
+
+// Helper to generate a large JSONL file with n lines.
+func writeLargeJSONLFile(t *testing.T, dir string, n int) string {
+	t.Helper()
+	path := filepath.Join(dir, "large.jsonl")
+	var buf bytes.Buffer
+	baseTime := time.Date(2025, 5, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		rec := map[string]interface{}{
+			"timestamp": baseTime.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+			"severity":  "info",
+			"service":   fmt.Sprintf("svc%d", i%10),
+			"host":      fmt.Sprintf("host%d", i%5),
+			"level":     "info",
+			"message":   fmt.Sprintf("ok %d", i),
+		}
+		if i%10000 == 0 {
+			rec["severity"] = "error"
+			rec["level"] = "error"
+			rec["message"] = "needle fail"
+		}
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal error: %v", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("failed to write large JSONL file: %v", err)
+	}
+	return path
+}
+
+// TestOpenSingleFileAndBinaryRejection tests opening single text/JSONL files and binary rejection.
+func TestOpenSingleFileAndBinaryRejection(t *testing.T) {
+	dir := t.TempDir()
+	// Text file
+	txtPath := writeTextFile(t, dir, "sample.txt", []string{"line1", "line2"})
+	s, err := Open(txtPath)
+	if err != nil {
+		t.Fatalf("Open failed for text file: %v", err)
+	}
+	defer s.Close()
+	files := s.Files()
+	if len(files) != 1 {
+		t.Fatalf("expected 1 file, got %d", len(files))
+	}
+	f := files[0]
+	if f.RelPath != filepath.Base(txtPath) {
+		t.Errorf("RelPath expected %s, got %s", filepath.Base(txtPath), f.RelPath)
+	}
+	if f.LineCount != 2 {
+		t.Errorf("LineCount expected 2, got %d", f.LineCount)
+	}
+	entries := s.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(entries))
+	}
+	raw, err := s.ReadRawLine(entries[0])
+	if err != nil {
+		t.Fatalf("ReadRawLine error: %v", err)
+	}
+	if raw != "line1" {
+		t.Errorf("ReadRawLine expected 'line1', got %q", raw)
+	}
+	rec, err := s.ReadRecord(entries[0])
+	if err != nil {
+		t.Fatalf("ReadRecord error: %v", err)
+	}
+	if rec.Record.Format != parser.FormatText {
+		t.Errorf("expected format Text, got %s", rec.Record.Format)
+	}
+	// JSONL file
+	jsonPath := writeJSONLFile(t, dir, "sample.jsonl", []map[string]interface{}{{"timestamp": time.Now().Format(time.RFC3339Nano), "severity": "info", "service": "svc", "host": "host", "level": "info", "message": "msg"}})
+	s2, err := Open(jsonPath)
+	if err != nil {
+		t.Fatalf("Open failed for JSONL file: %v", err)
+	}
+	defer s2.Close()
+	entries2 := s2.Entries()
+	if len(entries2) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries2))
+	}
+	rec2, err := s2.ReadRecord(entries2[0])
+	if err != nil {
+		t.Fatalf("ReadRecord error: %v", err)
+	}
+	if rec2.Record.Format != parser.FormatJSONL {
+		t.Errorf("unexpected record format: %s", rec2.Record.Format)
+	}
+	// Binary file
+	binPath := writeBinaryFile(t, dir, "binary.bin", []byte{0x00, 0x01, 0x02})
+	_, err = Open(binPath)
+	if err == nil {
+		t.Errorf("expected error opening binary file, got nil")
+	}
+}
+
+// TestOpenDirectoryFiltering tests directory filtering logic.
+func TestOpenDirectoryFiltering(t *testing.T) {
+	dir := t.TempDir()
+	writeSyslogRFC3164File(t, dir, "syslog/auth.log", []string{"Oct 11 22:14:15 myhost app: auth success"})
+	writeJSONLFile(t, dir, "app/service.jsonl", []map[string]interface{}{{"timestamp": time.Now().Format(time.RFC3339Nano), "severity": "debug", "service": "svc", "host": "host", "level": "debug", "message": "msg"}})
+	writeTextFile(t, dir, ".git/config", []string{"[core]"})
+	writeTextFile(t, dir, ".hidden.log", []string{"hidden"})
+	writeTextFile(t, dir, "archive.log.gz", []string{"gzipped"})
+	writeBinaryFile(t, dir, "dump.bin", []byte{0x00, 0x01})
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+	files := s.Files()
+	if len(files) != 2 {
+		t.Fatalf("expected 2 indexed files, got %d", len(files))
+	}
+	expected := []string{"app/service.jsonl", "syslog/auth.log"}
+	for i, f := range files {
+		if f.RelPath != expected[i] {
+			t.Errorf("expected file %s at index %d, got %s", expected[i], i, f.RelPath)
+		}
+	}
+}
+
+// TestLineEndingsLongLinesAndContinuations tests line ending handling and multiline stack traces.
+func TestLineEndingsLongLinesAndContinuations(t *testing.T) {
+	dir := t.TempDir()
+	// Line endings file
+	lePath := writeLineEndingsFile(t, dir, "lines.txt")
+	s, err := Open(lePath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+	entries := s.Entries()
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries, got %d", len(entries))
+	}
+	for i, e := range entries {
+		raw, err := s.ReadRawLine(e)
+		if err != nil {
+			t.Fatalf("ReadRawLine error: %v", err)
+		}
+		if len(raw) != int(e.ByteLen) {
+			t.Errorf("entry %d: ByteLen %d does not match actual %d", i, e.ByteLen, len(raw))
+		}
+	}
+	// Multiline stack trace
+	mtPath := writeMultilineFile(t, dir, "stack.txt")
+	s2, err := Open(mtPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s2.Close()
+	entries2 := s2.Entries()
+	if len(entries2) != 2 {
+		t.Fatalf("expected 2 entries for stack trace, got %d", len(entries2))
+	}
+	if !entries2[1].IsContinuation {
+		t.Errorf("second entry should be continuation")
+	}
+	if entries2[1].TimestampNano != entries2[0].TimestampNano {
+		t.Errorf("continuation timestamp mismatch")
+	}
+	if entries2[1].Severity != parser.SeverityError {
+		t.Errorf("continuation severity mismatch")
+	}
+	// Query for error severity within time window
+	start, _ := time.Parse(time.RFC3339, "2025-05-01T10:00:00Z")
+	end, _ := time.Parse(time.RFC3339, "2025-05-01T10:02:00Z")
+	qf := QueryFilter{Severities: []parser.Severity{parser.SeverityError}, StartTime: start, EndTime: end}
+	qr, err := s2.Query(qf)
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if len(qr.Records) != 2 {
+		t.Errorf("expected 2 matches for error severity, got %d", len(qr.Records))
+	}
+}
+
+// TestLargeFileScale100K tests large file handling.
+func TestLargeFileScale100K(t *testing.T) {
+	dir := t.TempDir()
+	path := writeLargeJSONLFile(t, dir, 100000)
+	s, err := Open(path, StoreOptions{MaxSamples: 500})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+	if len(s.Entries()) != 100000 {
+		t.Errorf("expected 100000 entries, got %d", len(s.Entries()))
+	}
+	if len(s.Samples()) != 500 {
+		t.Errorf("expected 500 samples, got %d", len(s.Samples()))
+	}
+	ov := s.Overview()
+	if ov.TotalLines != 100000 {
+		t.Errorf("expected TotalLines 100000, got %d", ov.TotalLines)
+	}
+	// Query for error severity with needle substring
+	start, _ := time.Parse(time.RFC3339, "2025-01-01T00:00:00Z")
+	end, _ := time.Parse(time.RFC3339, "2025-12-31T23:59:59Z")
+	qf := QueryFilter{StartTime: start, EndTime: end, Severities: []parser.Severity{parser.SeverityError}, QuerySubstring: "needle"}
+	t0 := time.Now()
+	qr, err := s.Query(qf)
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if qr.TotalMatches != 10 {
+		t.Errorf("expected 10 matches, got %d", qr.TotalMatches)
+	}
+	if time.Since(t0) > 5*time.Second {
+		t.Errorf("query took longer than 5s")
+	}
+}

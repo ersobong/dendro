@@ -1,0 +1,386 @@
+// AggregateRequest defines parameters for aggregation.
+ type AggregateRequest struct {
+     GroupBy   string
+     BucketSize string
+     Filter    QueryFilter
+     TopN      int
+ }
+
+ // AggregateBucket holds a key and its count.
+ type AggregateBucket struct {
+     Key   string
+     Count int
+ }
+
+ // AggregateResult holds aggregation output.
+ type AggregateResult struct {
+     GroupBy      string
+     Buckets      []AggregateBucket
+     TotalMatched int
+ }
+
+ // parseBucketDuration parses bucket duration string.
+ func parseBucketDuration(s string) (time.Duration, error) {
+     if s == "" {
+         s = "1m"
+     }
+     // support Nd
+     if strings.HasSuffix(s, "d") {
+         n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+         if err != nil {
+             return 0, err
+         }
+         return time.Duration(n) * 24 * time.Hour, nil
+     }
+     d, err := time.ParseDuration(s)
+     if err != nil {
+         return 0, err
+     }
+     if d <= 0 {
+         return 0, errors.New("bucket duration must be > 0")
+     }
+     return d, nil
+ }
+
+ // Aggregate performs aggregation on store entries.
+ func (s *Store) Aggregate(req AggregateRequest) (AggregateResult, error) {
+     s.mu.RLock()
+     if s.closed {
+         s.mu.RUnlock()
+         return AggregateResult{}, errors.New("store closed")
+     }
+     entries := s.entries
+     fileOverviews := s.fileOverviews
+     s.mu.RUnlock()
+
+     // Validate GroupBy
+     valid := false
+     var fieldName string
+     switch strings.ToLower(req.GroupBy) {
+     case "severity", "file", "service", "host", "time_bucket":
+         valid = true
+     default:
+         if strings.HasPrefix(strings.ToLower(req.GroupBy), "field:") {
+             fieldName = strings.TrimPrefix(req.GroupBy, "field:")
+             if fieldName != "" {
+                 valid = true
+             }
+         }
+     }
+     if !valid {
+         return AggregateResult{}, errors.New("invalid GroupBy")
+     }
+
+     // Parse bucket duration
+     bucketDur, err := parseBucketDuration(req.BucketSize)
+     if err != nil {
+         return AggregateResult{}, err
+     }
+
+     // Precompute file allowed and severity set
+     fileAllowed := make([]bool, len(fileOverviews))
+     for i, ov := range fileOverviews {
+         fileAllowed[i] = matchesFilePattern(ov.RelPath, req.Filter.FilePattern)
+     }
+     sevSet := make(map[parser.Severity]struct{})
+     for _, sev := range req.Filter.Severities {
+         ns := normalizeSeverity(sev)
+         sevSet[ns] = struct{}{}
+     }
+
+     // Compile regex if needed
+     var re *regexp.Regexp
+     if req.Filter.Regex != "" {
+         re, err = regexp.Compile(req.Filter.Regex)
+         if err != nil {
+             return AggregateResult{}, err
+         }
+     }
+
+     // Determine if we need to read record for each entry
+     needParse := false
+     if req.Filter.QuerySubstring != "" || re != nil || len(req.Filter.FieldEquals) > 0 || len(req.Filter.FieldContains) > 0 {
+         needParse = true
+     }
+     if strings.ToLower(req.GroupBy) == "service" || strings.ToLower(req.GroupBy) == "host" || strings.HasPrefix(strings.ToLower(req.GroupBy), "field:") {
+         needParse = true
+     }
+
+     // Map key to count
+     counts := make(map[string]int)
+     totalMatched := 0
+
+     for _, entry := range entries {
+         // File filter
+         if !fileAllowed[entry.FileID] {
+             continue
+         }
+         // Time filter
+         if !req.Filter.StartTime.IsZero() {
+             if entry.TimestampNano == 0 {
+                 continue
+             }
+             ts := time.Unix(0, entry.TimestampNano).UTC()
+             if ts.Before(req.Filter.StartTime) {
+                 continue
+             }
+         }
+         if !req.Filter.EndTime.IsZero() {
+             if entry.TimestampNano == 0 {
+                 continue
+             }
+             ts := time.Unix(0, entry.TimestampNano).UTC()
+             if ts.After(req.Filter.EndTime) {
+                 continue
+             }
+         }
+         // Severity filter
+         if len(sevSet) > 0 {
+             if _, ok := sevSet[entry.Severity]; !ok {
+                 continue
+             }
+         }
+
+         var rec LogRecord
+         if needParse {
+             rec, err = s.ReadRecord(entry)
+             if err != nil {
+                 return AggregateResult{}, err
+             }
+         }
+
+         // Raw substring
+         if req.Filter.QuerySubstring != "" {
+             if !strings.Contains(strings.ToLower(rec.RawLine), strings.ToLower(req.Filter.QuerySubstring)) {
+                 continue
+             }
+         }
+         // Regex
+         if re != nil {
+             if !re.MatchString(rec.RawLine) {
+                 continue
+             }
+         }
+         // Field predicates
+         if len(req.Filter.FieldEquals) > 0 || len(req.Filter.FieldContains) > 0 {
+             if !matchesFieldPredicates(rec, req.Filter.FieldEquals, req.Filter.FieldContains) {
+                 continue
+             }
+         }
+
+         // Determine key
+         var key string
+         switch strings.ToLower(req.GroupBy) {
+         case "time_bucket":
+             if entry.TimestampNano == 0 {
+                 continue
+             }
+             key = time.Unix(0, entry.TimestampNano).UTC().Truncate(bucketDur).Format(time.RFC3339)
+         case "severity":
+             key = string(entry.Severity)
+         case "file":
+             key = fileOverviews[entry.FileID].RelPath
+         case "service", "host":
+             if needParse {
+                 val, ok := lookupField(rec, strings.ToLower(req.GroupBy))
+                 if !ok || val == "" {
+                     val = "(unknown)"
+                 }
+                 key = val
+             } else {
+                 // Should not happen
+                 key = "(unknown)"
+             }
+         default:
+             // field:<key>
+             if strings.HasPrefix(strings.ToLower(req.GroupBy), "field:") {
+                 fkey := strings.TrimPrefix(strings.ToLower(req.GroupBy), "field:")
+                 if needParse {
+                     val, ok := lookupField(rec, fkey)
+                     if !ok || val == "" {
+                         val = "(unknown)"
+                     }
+                     key = val
+                 } else {
+                     key = "(unknown)"
+                 }
+             }
+         }
+
+         counts[key]++
+         totalMatched++
+     }
+
+     // Build buckets slice
+     buckets := make([]AggregateBucket, 0, len(counts))
+     for k, c := range counts {
+         buckets = append(buckets, AggregateBucket{Key: k, Count: c})
+     }
+
+     // Sort
+     if strings.ToLower(req.GroupBy) == "time_bucket" {
+         sort.Slice(buckets, func(i, j int) bool { return buckets[i].Key < buckets[j].Key })
+     } else {
+         sort.Slice(buckets, func(i, j int) bool {
+             if buckets[i].Count == buckets[j].Count {
+                 return buckets[i].Key < buckets[j].Key
+             }
+             return buckets[i].Count > buckets[j].Count
+         })
+     }
+
+     if req.TopN > 0 && len(buckets) > req.TopN {
+         buckets = buckets[:req.TopN]
+     }
+
+     return AggregateResult{GroupBy: req.GroupBy, Buckets: buckets, TotalMatched: totalMatched}, nil
+ }
+
+ // ContextRequest defines parameters for context retrieval.
+ type ContextRequest struct {
+     File     string
+     LineNum  uint32
+     Before   int
+     After    int
+     Timestamp time.Time
+     Window    time.Duration
+     Limit     int
+ }
+
+ // ContextResult holds target record and surrounding records.
+ type ContextResult struct {
+     Target  *LogRecord
+     Records []LogRecord
+ }
+
+ // GetContext retrieves context around a target record.
+ func (s *Store) GetContext(req ContextRequest) (ContextResult, error) {
+     s.mu.RLock()
+     if s.closed {
+         s.mu.RUnlock()
+         return ContextResult{}, errors.New("store closed")
+     }
+     fileOverviews := s.fileOverviews
+     entries := s.entries
+     s.mu.RUnlock()
+
+     var fileID uint16
+     if req.File != "" {
+         for _, ov := range fileOverviews {
+             if ov.RelPath == req.File || ov.Path == req.File || filepath.Base(ov.RelPath) == req.File || filepath.ToSlash(filepath.Clean(req.File)) == ov.RelPath {
+                 fileID = ov.FileID
+                 break
+             }
+         }
+         if fileID == 0 {
+             return ContextResult{}, errors.New("file not found")
+         }
+     }
+
+     var targetEntry *CompactEntry
+     var targetRec LogRecord
+     if req.LineNum > 0 {
+         for _, e := range entries {
+             if e.FileID == fileID && e.LineNum == req.LineNum {
+                 targetEntry = &e
+                 break
+             }
+         }
+         if targetEntry == nil {
+             return ContextResult{}, errors.New("target entry not found")
+         }
+         rec, err := s.ReadRecord(*targetEntry)
+         if err != nil {
+             return ContextResult{}, err
+         }
+         targetRec = rec
+     }
+
+     res := ContextResult{Target: nil, Records: []LogRecord{}}
+     if targetEntry != nil {
+         res.Target = &targetRec
+     }
+
+     // Window mode
+     if req.Window > 0 {
+         var targetTS time.Time
+         if !req.Timestamp.IsZero() {
+             targetTS = req.Timestamp.UTC()
+         } else if targetEntry != nil {
+             if targetEntry.TimestampNano == 0 {
+                 return ContextResult{}, errors.New("target entry has no timestamp")
+             }
+             targetTS = time.Unix(0, targetEntry.TimestampNano).UTC()
+         } else {
+             return ContextResult{}, errors.New("cannot determine target timestamp")
+         }
+         start := targetTS.Add(-req.Window).UnixNano()
+         end := targetTS.Add(req.Window).UnixNano()
+         // Collect matching entries
+         var windowEntries []CompactEntry
+         for _, e := range entries {
+             if e.TimestampNano == 0 {
+                 continue
+             }
+             ts := e.TimestampNano
+             if ts >= start && ts <= end {
+                 windowEntries = append(windowEntries, e)
+             }
+         }
+         sort.Slice(windowEntries, func(i, j int) bool {
+             if windowEntries[i].TimestampNano == windowEntries[j].TimestampNano {
+                 if windowEntries[i].FileID == windowEntries[j].FileID {
+                     return windowEntries[i].LineNum < windowEntries[j].LineNum
+                 }
+                 return windowEntries[i].FileID < windowEntries[j].FileID
+             }
+             return windowEntries[i].TimestampNano < windowEntries[j].TimestampNano
+         })
+         limit := 100
+         if req.Limit > 0 {
+             limit = req.Limit
+         }
+         if len(windowEntries) > limit {
+             windowEntries = windowEntries[:limit]
+         }
+         for _, e := range windowEntries {
+             rec, err := s.ReadRecord(e)
+             if err != nil {
+                 return ContextResult{}, err
+             }
+             res.Records = append(res.Records, rec)
+         }
+         return res, nil
+     }
+
+     // Line range mode
+     if req.File == "" || req.LineNum == 0 {
+         return ContextResult{}, errors.New("file and line number required for line range mode")
+     }
+     before := 5
+     after := 5
+     if req.Before > 0 {
+         before = req.Before
+     }
+     if req.After > 0 {
+         after = req.After
+     }
+     startLine := int(req.LineNum) - before
+     if startLine < 1 {
+         startLine = 1
+     }
+     endLine := int(req.LineNum) + after
+     for _, e := range entries {
+         if e.FileID != fileID {
+             continue
+         }
+         if int(e.LineNum) >= startLine && int(e.LineNum) <= endLine {
+             rec, err := s.ReadRecord(e)
+             if err != nil {
+                 return ContextResult{}, err
+             }
+             res.Records = append(res.Records, rec)
+         }
+     }
+     return res, nil
+ }
