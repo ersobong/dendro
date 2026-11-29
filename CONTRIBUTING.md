@@ -57,4 +57,4 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
 
 ## 4. Security & Configuration Hygiene
 
-Never commit personal/LAN hostnames, non‑default ports, local API keys (`.dendro.json`), or local AI assistant workspace rules (`AGENTS.md`, `GEMINI.md`, `.agents/`).
+Never commit personal/LAN hostnames, non‑default ports, local API keys (`.dendro.json`, `*.local.json`), or local AI assistant workspace rules (`AGENTS.md`, `GEMINI.md`, `.agent/`, `.agents/`).
