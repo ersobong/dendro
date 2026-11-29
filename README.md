@@ -85,7 +85,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── CONTRIBUTING.md
 ```
 
-> **Status**: `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, and `internal/schema` are implemented (Checkpoints 1–4); `internal/agent`, `internal/cli`, and `cmd/dendro` are scheduled for Checkpoints 5–6.
+> **Status**: `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, and `internal/agent` are implemented (Checkpoints 1–5); `internal/cli`, `cmd/dendro`, and `testdata/` are scheduled for Checkpoint 6.
 
 ### Build, Format, Vet, Test
 

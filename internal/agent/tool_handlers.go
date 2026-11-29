@@ -1,0 +1,445 @@
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"dendro/internal/parser"
+	"dendro/internal/schema"
+	"dendro/internal/store"
+)
+
+type formattedRecord struct {
+	Citation   string         `json:"citation"`
+	File       string         `json:"file"`
+	Line       uint32         `json:"line"`
+	Timestamp  string         `json:"timestamp,omitempty"`
+	Severity   string         `json:"severity"`
+	Host       string         `json:"host,omitempty"`
+	Service    string         `json:"service,omitempty"`
+	PID        string         `json:"pid,omitempty"`
+	Message    string         `json:"message,omitempty"`
+	Fields     map[string]any `json:"fields,omitempty"`
+	RawPreview string         `json:"raw_preview"`
+}
+
+type toolFilterArgs struct {
+	FilePattern    string            `json:"file_pattern"`
+	StartTime      string            `json:"start_time"`
+	EndTime        string            `json:"end_time"`
+	Severities     []string          `json:"severities"`
+	FieldEquals    map[string]string `json:"field_equals"`
+	FieldContains  map[string]string `json:"field_contains"`
+	QuerySubstring string            `json:"query_substring"`
+	Regex          string            `json:"regex"`
+}
+
+func (a *Agent) execGetLogOverview(argsJSON string) (string, error) {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("invalid arguments for get_log_overview: %w", err)
+	}
+	ov := a.store.Overview()
+	type fileOut struct {
+		RelPath         string                  `json:"rel_path"`
+		Format          string                  `json:"format"`
+		TimestampLayout string                  `json:"timestamp_layout,omitempty"`
+		LineCount       int                     `json:"line_count"`
+		MinTimestamp    string                  `json:"min_timestamp,omitempty"`
+		MaxTimestamp    string                  `json:"max_timestamp,omitempty"`
+		SeverityCounts  map[parser.Severity]int `json:"severity_counts"`
+	}
+	files := make([]fileOut, 0, len(ov.Files))
+	for _, f := range ov.Files {
+		fo := fileOut{
+			RelPath:         f.RelPath,
+			Format:          f.Format,
+			TimestampLayout: f.TimestampLayout,
+			LineCount:       f.LineCount,
+			SeverityCounts:  f.SeverityCounts,
+		}
+		if !f.MinTimestamp.IsZero() {
+			fo.MinTimestamp = f.MinTimestamp.UTC().Format(time.RFC3339Nano)
+		}
+		if !f.MaxTimestamp.IsZero() {
+			fo.MaxTimestamp = f.MaxTimestamp.UTC().Format(time.RFC3339Nano)
+		}
+		files = append(files, fo)
+	}
+	out := struct {
+		Files          []fileOut               `json:"files"`
+		TotalFiles     int                     `json:"total_files"`
+		TotalLines     int                     `json:"total_lines"`
+		FormatCounts   map[string]int          `json:"format_counts"`
+		MinTimestamp   string                  `json:"min_timestamp,omitempty"`
+		MaxTimestamp   string                  `json:"max_timestamp,omitempty"`
+		SeverityCounts map[parser.Severity]int `json:"severity_counts"`
+	}{
+		Files:          files,
+		TotalFiles:     ov.TotalFiles,
+		TotalLines:     ov.TotalLines,
+		FormatCounts:   ov.FormatCounts,
+		SeverityCounts: ov.SeverityCounts,
+	}
+	if !ov.MinTimestamp.IsZero() {
+		out.MinTimestamp = ov.MinTimestamp.UTC().Format(time.RFC3339Nano)
+	}
+	if !ov.MaxTimestamp.IsZero() {
+		out.MaxTimestamp = ov.MaxTimestamp.UTC().Format(time.RFC3339Nano)
+	}
+	return marshalCompactJSON(out)
+}
+
+func (a *Agent) execGetInferredSchema(argsJSON string) (string, error) {
+	var args struct {
+		Category string `json:"category"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("invalid arguments for get_inferred_schema: %w", err)
+	}
+	cat := strings.ToLower(strings.TrimSpace(args.Category))
+	if cat == "" {
+		cat = "all"
+	}
+	rep := a.Schema()
+	switch cat {
+	case "all":
+	case "canonical":
+		rep.DynamicFields = []schema.FieldProfile{}
+	case "dynamic":
+		rep.CanonicalFields = []schema.FieldProfile{}
+	default:
+		return "", fmt.Errorf("invalid category %q (expected all, canonical, or dynamic)", args.Category)
+	}
+	return marshalCompactJSON(rep)
+}
+
+func (a *Agent) execQueryLogs(argsJSON string) (string, error) {
+	var args struct {
+		toolFilterArgs
+		Limit  int `json:"limit"`
+		Offset int `json:"offset"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("invalid arguments for query_logs: %w", err)
+	}
+	filter, err := buildQueryFilter(args.toolFilterArgs)
+	if err != nil {
+		return "", err
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = DefaultQueryLimit
+	} else if limit > MaxQueryLimit {
+		limit = MaxQueryLimit
+	}
+	offset := args.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	filter.Limit = limit
+	filter.Offset = offset
+
+	res, err := a.store.Query(filter)
+	if err != nil {
+		return "", err
+	}
+	formatted := formatRecords(res.Records)
+	out := struct {
+		TotalMatches  int               `json:"total_matches"`
+		ReturnedCount int               `json:"returned_count"`
+		Limit         int               `json:"limit"`
+		Offset        int               `json:"offset"`
+		HasMore       bool              `json:"has_more"`
+		Records       []formattedRecord `json:"records"`
+	}{
+		TotalMatches:  res.TotalMatches,
+		ReturnedCount: len(formatted),
+		Limit:         res.Limit,
+		Offset:        res.Offset,
+		HasMore:       res.Offset+len(formatted) < res.TotalMatches,
+		Records:       formatted,
+	}
+	return marshalCompactJSON(out)
+}
+
+func (a *Agent) execAggregateLogs(argsJSON string) (string, error) {
+	var args struct {
+		toolFilterArgs
+		GroupBy    string `json:"group_by"`
+		BucketSize string `json:"bucket_size"`
+		TopN       int    `json:"top_n"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("invalid arguments for aggregate_logs: %w", err)
+	}
+	groupBy := strings.TrimSpace(args.GroupBy)
+	if groupBy == "" {
+		return "", errors.New("group_by is required")
+	}
+	bucketSize := strings.TrimSpace(args.BucketSize)
+	if strings.EqualFold(groupBy, "time_bucket") && bucketSize == "" {
+		bucketSize = "1h"
+	}
+	topN := args.TopN
+	if topN <= 0 {
+		topN = DefaultAggregateTopN
+	} else if topN > MaxAggregateTopN {
+		topN = MaxAggregateTopN
+	}
+	filter, err := buildQueryFilter(args.toolFilterArgs)
+	if err != nil {
+		return "", err
+	}
+	res, err := a.store.Aggregate(store.AggregateRequest{
+		GroupBy:    groupBy,
+		BucketSize: bucketSize,
+		Filter:     filter,
+		TopN:       topN,
+	})
+	if err != nil {
+		return "", err
+	}
+	if res.Buckets == nil {
+		res.Buckets = []store.AggregateBucket{}
+	}
+	out := struct {
+		GroupBy      string                  `json:"group_by"`
+		TotalMatched int                     `json:"total_matched"`
+		Buckets      []store.AggregateBucket `json:"buckets"`
+	}{
+		GroupBy:      res.GroupBy,
+		TotalMatched: res.TotalMatched,
+		Buckets:      res.Buckets,
+	}
+	return marshalCompactJSON(out)
+}
+
+func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
+	var args struct {
+		File      string `json:"file"`
+		LineNum   int    `json:"line_num"`
+		Before    *int   `json:"before"`
+		After     *int   `json:"after"`
+		Timestamp string `json:"timestamp"`
+		Window    string `json:"window"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("invalid arguments for get_log_context: %w", err)
+	}
+	if args.LineNum < 0 {
+		return "", errors.New("line_num must be >= 0")
+	}
+	before := DefaultContextLines
+	if args.Before != nil {
+		if *args.Before < 0 {
+			return "", errors.New("before must be >= 0")
+		}
+		before = *args.Before
+		if before > MaxContextLines {
+			before = MaxContextLines
+		}
+	}
+	after := DefaultContextLines
+	if args.After != nil {
+		if *args.After < 0 {
+			return "", errors.New("after must be >= 0")
+		}
+		after = *args.After
+		if after > MaxContextLines {
+			after = MaxContextLines
+		}
+	}
+	var ts time.Time
+	if strings.TrimSpace(args.Timestamp) != "" {
+		parsed, err := parseToolTimestamp(args.Timestamp)
+		if err != nil {
+			return "", fmt.Errorf("invalid timestamp: %w", err)
+		}
+		ts = parsed
+	}
+	var win time.Duration
+	if strings.TrimSpace(args.Window) != "" {
+		parsed, err := parseWindowDuration(args.Window)
+		if err != nil {
+			return "", fmt.Errorf("invalid window: %w", err)
+		}
+		win = parsed
+	}
+	if win == 0 && (strings.TrimSpace(args.File) == "" || args.LineNum <= 0) {
+		return "", errors.New("file and line_num (> 0) are required when window is not set")
+	}
+
+	res, err := a.store.GetContext(store.ContextRequest{
+		File:      strings.TrimSpace(args.File),
+		LineNum:   uint32(args.LineNum),
+		Before:    before,
+		After:     after,
+		Timestamp: ts,
+		Window:    win,
+		Limit:     MaxContextWindowResults,
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(res.Records) > MaxContextWindowResults {
+		res.Records = res.Records[:MaxContextWindowResults]
+	}
+	var target *formattedRecord
+	if res.Target != nil {
+		tr := formatRecord(*res.Target)
+		target = &tr
+	}
+	records := formatRecords(res.Records)
+	out := struct {
+		Target  *formattedRecord  `json:"target,omitempty"`
+		Count   int               `json:"count"`
+		Records []formattedRecord `json:"records"`
+	}{
+		Target:  target,
+		Count:   len(records),
+		Records: records,
+	}
+	return marshalCompactJSON(out)
+}
+
+func buildQueryFilter(args toolFilterArgs) (store.QueryFilter, error) {
+	var f store.QueryFilter
+	f.FilePattern = strings.TrimSpace(args.FilePattern)
+	f.FieldEquals = args.FieldEquals
+	f.FieldContains = args.FieldContains
+	f.QuerySubstring = args.QuerySubstring
+	f.Regex = args.Regex
+
+	if strings.TrimSpace(args.StartTime) != "" {
+		ts, err := parseToolTimestamp(args.StartTime)
+		if err != nil {
+			return store.QueryFilter{}, fmt.Errorf("invalid start_time: %w", err)
+		}
+		f.StartTime = ts
+	}
+	if strings.TrimSpace(args.EndTime) != "" {
+		ts, err := parseToolTimestamp(args.EndTime)
+		if err != nil {
+			return store.QueryFilter{}, fmt.Errorf("invalid end_time: %w", err)
+		}
+		f.EndTime = ts
+	}
+	for _, s := range args.Severities {
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" {
+			f.Severities = append(f.Severities, parser.NormalizeSeverity(trimmed))
+		}
+	}
+	return f, nil
+}
+
+func parseToolTimestamp(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, errors.New("empty timestamp")
+	}
+	ts, _, _, ok := parser.NewTimestampDetector(time.Now().UTC()).ParseValue(s)
+	if !ok {
+		return time.Time{}, fmt.Errorf("unrecognized timestamp format %q", raw)
+	}
+	return ts.UTC(), nil
+}
+
+func parseWindowDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty duration")
+	}
+	if strings.HasSuffix(strings.ToLower(s), "d") {
+		numStr := strings.TrimSpace(s[:len(s)-1])
+		n, err := strconv.Atoi(numStr)
+		if err != nil {
+			return 0, err
+		}
+		if n <= 0 {
+			return 0, errors.New("duration must be > 0")
+		}
+		if n > int(math.MaxInt64/int64(24*time.Hour)) {
+			return 0, errors.New("duration overflow")
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, errors.New("duration must be > 0")
+	}
+	return d, nil
+}
+
+func formatRecords(records []store.LogRecord) []formattedRecord {
+	out := make([]formattedRecord, 0, len(records))
+	for _, rec := range records {
+		out = append(out, formatRecord(rec))
+	}
+	return out
+}
+
+func formatRecord(rec store.LogRecord) formattedRecord {
+	fr := formattedRecord{
+		Citation:   fmt.Sprintf("[%s:%d]", rec.RelPath, rec.LineNum),
+		File:       rec.RelPath,
+		Line:       rec.LineNum,
+		Severity:   string(rec.Record.Severity),
+		Host:       rec.Record.Host,
+		Service:    rec.Record.Service,
+		PID:        rec.Record.PID,
+		Message:    truncateRunes(rec.Record.Message, MaxLinePreviewRunes),
+		Fields:     truncateFields(rec.Record.Fields, MaxLinePreviewRunes),
+		RawPreview: truncateRunes(rec.RawLine, MaxLinePreviewRunes),
+	}
+	if rec.Record.HasTimestamp {
+		fr.Timestamp = rec.Record.Timestamp.UTC().Format(time.RFC3339Nano)
+	}
+	return fr
+}
+
+func truncateFields(fields map[string]any, maxRunes int) map[string]any {
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(fields))
+	for k, v := range fields {
+		if sv, ok := v.(string); ok {
+			out[k] = truncateRunes(sv, maxRunes)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+func marshalCompactJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
