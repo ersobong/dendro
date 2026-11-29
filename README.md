@@ -14,7 +14,7 @@
 
 - **Automatic Timestamp Detection & UTC Normalization** – Supports RFC 3339 / ISO‑8601, BSD syslog (with smart reference‑year and leap‑year/rollover inference), Apache CLF, RFC 1123/2822, slash dates, and Unix epochs (`s`, `ms`, `us`, `ns`).  Per‑file `O(1)` layout caching keeps detection fast.
 
-- **Scale‑Agnostic Hybrid Architecture** – Compact in‑memory metadata + byte‑offset indexing (`os.File.ReadAt`) and bounded head+reservoir sampling.  Handles both small snippets and multi‑gigabyte logs within a 64 KiB LLM context window.
+- **Scale‑Agnostic Hybrid Architecture** – Compact in‑memory metadata + byte‑offset indexing (`os.File.ReadAt`) and bounded head+reservoir sampling.  Handles both small snippets and multi‑gigabyte logs within a 64K-token LLM context window.
 
 - **Schema Discovery & Educated Field Inference** – Deterministic canonical field identification (`timestamp`, `severity`, `host`, `service`, `pid`, `message`) plus statistical dynamic field profiling.  LLM‑inferred semantic descriptions and confidence scores are attached.
 
@@ -84,6 +84,8 @@ Dendro resolves configuration in the following order (highest precedence last):
 ├── README.md
 └── CONTRIBUTING.md
 ```
+
+> **Status**: `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, and `internal/schema` are implemented (Checkpoints 1–4); `internal/agent`, `internal/cli`, and `cmd/dendro` are scheduled for Checkpoints 5–6.
 
 ### Build, Format, Vet, Test
 

@@ -46,14 +46,14 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 ---
 
 ## Checkpoint 4: OpenAI-Compatible Client & Educated Schema Inference (`internal/llm`, `internal/schema`)
-- [ ] Implement `internal/llm/client.go`:
+- [x] Implement `internal/llm/client.go`:
   - Pure-Go OpenAI-compatible HTTP client supporting `CheckHealth(ctx)` (`GET /models`) and `ChatCompletion(ctx, req)` (`POST /chat/completions` with `messages`, `tools`, `tool_calls`, `temperature`).
   - Clean error handling and timeout controls.
-- [ ] Implement `internal/schema/profiler.go` & `infer.go`:
+- [x] Implement `internal/schema/profiler.go` & `infer.go`:
   - Deterministic field profiler that inspects canonical fields (`timestamp`, `severity`, `host`, `service`, `pid`, `message`) and dynamic fields (presence %, heuristic value pattern type: `ip`, `uuid`, `int`, `float`, `bool`, `duration`, `http_status`, `url`, `enum`, `string`, distinct cardinality, and top sample values).
   - Heuristic baseline guesser (provides instant baseline semantic descriptions for common patterns and key names even before/without LLM).
   - LLM semantic enhancer (`EnrichWithLLM`): sends compact field summaries + representative sample lines to the LLM and parses structured educated guesses (`inferred_meaning`, `semantic_type`, `confidence`, `evidence`) with graceful fallback if offline.
-- [ ] Write unit tests in `internal/llm/client_test.go` and `internal/schema/schema_test.go` using `httptest.Server`.
+- [x] Write unit tests in `internal/llm/client_test.go` and `internal/schema/schema_test.go` using `httptest.Server`.
 - **Verification**: `go test ./internal/llm/... ./internal/schema/... -v`
 
 ---
