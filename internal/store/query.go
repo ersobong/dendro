@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -13,9 +14,6 @@ import (
 	"dendro/internal/parser"
 )
 
-// OverviewReport holds aggregated statistics for a Store.
-
-// AggregateRequest defines parameters for aggregation.
 // AggregateRequest defines parameters for aggregation.
 type AggregateRequest struct {
 	GroupBy    string
@@ -35,8 +33,6 @@ type AggregateResult struct {
 	GroupBy      string
 	Buckets      []AggregateBucket
 	TotalMatched int
-	Counts       map[string]int
-	Top          []AggregateBucket
 }
 
 // parseBucketDuration parses bucket duration string.
@@ -52,6 +48,9 @@ func parseBucketDuration(s string) (time.Duration, error) {
 		}
 		if n <= 0 {
 			return 0, errors.New("bucket duration must be > 0")
+		}
+		if n > int(math.MaxInt64/int64(24*time.Hour)) {
+			return 0, errors.New("bucket duration overflow")
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
@@ -84,7 +83,7 @@ func (s *Store) Aggregate(req AggregateRequest) (AggregateResult, error) {
 		valid = true
 	default:
 		if strings.HasPrefix(strings.ToLower(req.GroupBy), "field:") {
-			fieldName = strings.TrimPrefix(req.GroupBy, "field:")
+			fieldName = strings.TrimSpace(req.GroupBy[len("field:"):])
 			if fieldName != "" {
 				valid = true
 			}
@@ -120,15 +119,9 @@ func (s *Store) Aggregate(req AggregateRequest) (AggregateResult, error) {
 		}
 	}
 
-	// Determine if we need to read record for each entry
-	needParse := false
-	if req.Filter.QuerySubstring != "" || re != nil || len(req.Filter.FieldEquals) > 0 || len(req.Filter.FieldContains) > 0 {
-		needParse = true
-	}
-	if strings.ToLower(req.GroupBy) == "service" || strings.ToLower(req.GroupBy) == "host" || strings.HasPrefix(strings.ToLower(req.GroupBy), "field:") {
-		needParse = true
-	}
-
+	needRaw := req.Filter.QuerySubstring != "" || re != nil
+	needParse := len(req.Filter.FieldEquals) > 0 || len(req.Filter.FieldContains) > 0 || strings.EqualFold(req.GroupBy, "service") || strings.EqualFold(req.GroupBy, "host") || fieldName != ""
+	lowerSubstr := strings.ToLower(req.Filter.QuerySubstring)
 	// Map key to count
 	counts := make(map[string]int)
 	totalMatched := 0
@@ -164,27 +157,25 @@ func (s *Store) Aggregate(req AggregateRequest) (AggregateResult, error) {
 			}
 		}
 
+		if needRaw {
+			raw, err := s.ReadRawLine(entry)
+			if err != nil {
+				return AggregateResult{}, err
+			}
+			if lowerSubstr != "" && !strings.Contains(strings.ToLower(raw), lowerSubstr) {
+				continue
+			}
+			if re != nil && !re.MatchString(raw) {
+				continue
+			}
+		}
 		var rec LogRecord
 		if needParse {
 			rec, err = s.ReadRecord(entry)
 			if err != nil {
 				return AggregateResult{}, err
 			}
-		}
-
-		// Raw substring
-		if req.Filter.QuerySubstring != "" {
-			if !strings.Contains(strings.ToLower(rec.RawLine), strings.ToLower(req.Filter.QuerySubstring)) {
-				continue
-			}
-		}
-		// Regex
-		if re != nil {
-			if !re.MatchString(rec.RawLine) {
-				continue
-			}
-		}
-		// Field predicates
+		} // Field predicates
 		if len(req.Filter.FieldEquals) > 0 || len(req.Filter.FieldContains) > 0 {
 			if !matchesFieldPredicates(rec, req.Filter.FieldEquals, req.Filter.FieldContains) {
 				continue
@@ -215,11 +206,9 @@ func (s *Store) Aggregate(req AggregateRequest) (AggregateResult, error) {
 				key = "(unknown)"
 			}
 		default:
-			// field:<key>
-			if strings.HasPrefix(strings.ToLower(req.GroupBy), "field:") {
-				fkey := strings.TrimPrefix(strings.ToLower(req.GroupBy), "field:")
+			if fieldName != "" {
 				if needParse {
-					val, ok := lookupField(rec, fkey)
+					val, ok := lookupField(rec, fieldName)
 					if !ok || val == "" {
 						val = "(unknown)"
 					}
@@ -287,21 +276,42 @@ func (s *Store) GetContext(req ContextRequest) (ContextResult, error) {
 	entries := s.entries
 	s.mu.RUnlock()
 
+	if req.Window < 0 || req.Before < 0 || req.After < 0 {
+		return ContextResult{}, errors.New("window, before, and after must be >= 0")
+	}
+	reqFile := strings.TrimSpace(req.File)
+	if req.LineNum > 0 && reqFile == "" {
+		return ContextResult{}, errors.New("file is required when line_num is specified")
+	}
+
 	var fileID uint16
 	found := false
-	if req.File != "" {
+	if reqFile != "" {
+		cleanReq := filepath.ToSlash(filepath.Clean(reqFile))
 		for _, ov := range fileOverviews {
-			if ov.RelPath == req.File || ov.Path == req.File || filepath.Base(ov.RelPath) == req.File || filepath.ToSlash(filepath.Clean(req.File)) == ov.RelPath {
+			if ov.RelPath == reqFile || ov.Path == reqFile || ov.RelPath == cleanReq {
 				fileID = ov.FileID
 				found = true
 				break
 			}
 		}
 		if !found {
+			matches := 0
+			for _, ov := range fileOverviews {
+				if filepath.Base(ov.RelPath) == reqFile {
+					fileID = ov.FileID
+					found = true
+					matches++
+				}
+			}
+			if matches > 1 {
+				return ContextResult{}, fmt.Errorf("ambiguous file name %q", reqFile)
+			}
+		}
+		if !found {
 			return ContextResult{}, errors.New("file not found")
 		}
 	}
-
 	var targetEntry *CompactEntry
 	var targetRec LogRecord
 	if req.LineNum > 0 {
@@ -431,6 +441,15 @@ func (s *Store) Overview() OverviewReport {
 		SeverityCounts: make(map[parser.Severity]int),
 	}
 	copy(report.Files, s.fileOverviews)
+	for i, ov := range report.Files {
+		if ov.SeverityCounts != nil {
+			cloned := make(map[parser.Severity]int, len(ov.SeverityCounts))
+			for k, v := range ov.SeverityCounts {
+				cloned[k] = v
+			}
+			report.Files[i].SeverityCounts = cloned
+		}
+	}
 	report.TotalFiles = len(s.fileOverviews)
 
 	for _, ov := range s.fileOverviews {
@@ -513,8 +532,11 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 		sevSet[ns] = struct{}{}
 	}
 
-	var results []LogRecord
+	results := []LogRecord{}
 	totalMatches := 0
+	needRaw := filter.QuerySubstring != "" || re != nil
+	needParsed := len(filter.FieldEquals) > 0 || len(filter.FieldContains) > 0
+	lowerSubstr := strings.ToLower(filter.QuerySubstring)
 
 	for _, entry := range entries {
 		// File filter
@@ -547,62 +569,23 @@ func (s *Store) Query(filter QueryFilter) (QueryResult, error) {
 			}
 		}
 
-		// Determine if we need to parse record
-		needParse := filter.QuerySubstring != "" || re != nil || len(filter.FieldEquals) > 0 || len(filter.FieldContains) > 0
-
-		if !needParse {
-			// Fast path: no raw or field predicates
+		if matched, rec, shouldAppend, err := s.evalQueryEntry(entry, needRaw, needParsed, lowerSubstr, re, filter, totalMatches, len(results)); err != nil {
+			return QueryResult{}, err
+		} else if matched {
 			totalMatches++
-			if totalMatches > filter.Offset && len(results) < filter.Limit {
-				rec, err := s.ReadRecord(entry)
-				if err != nil {
-					return QueryResult{}, err
-				}
+			if shouldAppend {
 				results = append(results, rec)
 			}
-			continue
-		}
-
-		rec, err := s.ReadRecord(entry)
-		if err != nil {
-			return QueryResult{}, err
-		}
-		raw := rec.RawLine
-		// Raw substring
-		if filter.QuerySubstring != "" {
-			if !strings.Contains(strings.ToLower(raw), strings.ToLower(filter.QuerySubstring)) {
-				continue
-			}
-		}
-		// Regex
-		if re != nil {
-			if !re.MatchString(raw) {
-				continue
-			}
-		}
-		// Field predicates
-		if len(filter.FieldEquals) > 0 || len(filter.FieldContains) > 0 {
-			if !matchesFieldPredicates(rec, filter.FieldEquals, filter.FieldContains) {
-				continue
-			}
-		}
-		totalMatches++
-		if totalMatches > filter.Offset && len(results) < filter.Limit {
-			results = append(results, rec)
 		}
 	}
-
 	return QueryResult{Records: results, TotalMatches: totalMatches, Limit: filter.Limit, Offset: filter.Offset}, nil
 }
 
-// matchesFilePattern returns true if relPath matches pattern.
 func matchesFilePattern(relPath, pattern string) bool {
-	if pattern == "" {
+	if len(pattern) == 0 {
 		return true
 	}
-	// Try filepath.Match on full path
 	if ok, err := filepath.Match(pattern, relPath); err == nil && ok {
-		return true
 	}
 	// Try on base name
 	if ok, err := filepath.Match(pattern, filepath.Base(relPath)); err == nil && ok {
@@ -624,8 +607,15 @@ func matchesFieldPredicates(rec LogRecord, equals, contains map[string]string) b
 		if !ok {
 			return false
 		}
-		if val != v && !((strings.EqualFold(k, "level") || strings.EqualFold(k, "severity")) && strings.EqualFold(val, v)) {
-			return false
+		if val != v {
+			if !(strings.EqualFold(k, "level") || strings.EqualFold(k, "severity")) {
+				return false
+			}
+			normVal := parser.NormalizeSeverity(val)
+			normWant := parser.NormalizeSeverity(v)
+			if !strings.EqualFold(val, v) && (normVal == parser.SeverityUnknown || normVal != normWant) {
+				return false
+			}
 		}
 	}
 	for k, substr := range contains {
@@ -639,46 +629,43 @@ func matchesFieldPredicates(rec LogRecord, equals, contains map[string]string) b
 
 // lookupField retrieves a field value from a record, checking canonical fields first.
 func lookupField(rec LogRecord, key string) (string, bool) {
-	// Exact field key
 	if val, ok := rec.Record.Fields[key]; ok {
+		if val == nil {
+			return "", false
+		}
 		return fmt.Sprintf("%v", val), true
 	}
-	// Canonical fields
 	switch strings.ToLower(key) {
 	case "host":
-		if rec.Record.Host == "" {
-			return "", false
+		if rec.Record.Host != "" {
+			return rec.Record.Host, true
 		}
-		return rec.Record.Host, true
 	case "service":
-		if rec.Record.Service == "" {
-			return "", false
+		if rec.Record.Service != "" {
+			return rec.Record.Service, true
 		}
-		return rec.Record.Service, true
 	case "pid":
-		if rec.Record.PID == "" {
-			return "", false
+		if rec.Record.PID != "" {
+			return rec.Record.PID, true
 		}
-		return rec.Record.PID, true
 	case "level", "severity":
-		if string(rec.Record.Severity) == "" {
-			return "", false
+		if string(rec.Record.Severity) != "" {
+			return string(rec.Record.Severity), true
 		}
-		return string(rec.Record.Severity), true
 	case "message", "msg":
-		if rec.Record.Message == "" {
-			return "", false
+		if rec.Record.Message != "" {
+			return rec.Record.Message, true
 		}
-		return rec.Record.Message, true
 	case "format":
-		if rec.Record.Format == "" {
-			return "", false
+		if rec.Record.Format != "" {
+			return rec.Record.Format, true
 		}
-		return rec.Record.Format, true
 	}
-	// Case-insensitive key lookup
 	for k, v := range rec.Record.Fields {
 		if strings.EqualFold(k, key) {
+			if v == nil {
+				return "", false
+			}
 			return fmt.Sprintf("%v", v), true
 		}
 	}

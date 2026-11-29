@@ -128,3 +128,101 @@ func TestGetContext(t *testing.T) {
 		}
 	}
 }
+func TestGetContextEdgeCasesAndAmbiguity(t *testing.T) {
+	dir := t.TempDir()
+	writeSyslogRFC5424File(t, dir, "a/app.log", []string{
+		"2025-05-01T10:00:00Z INFO a1",
+	})
+	writeSyslogRFC5424File(t, dir, "b/app.log", []string{
+		"2025-05-01T10:00:01Z INFO b1",
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	// Empty file with LineNum > 0 should error
+	if _, err := s.GetContext(ContextRequest{LineNum: 1}); err == nil {
+		t.Errorf("expected error for empty file with LineNum > 0")
+	}
+
+	// Negative Window
+	if _, err := s.GetContext(ContextRequest{File: "a/app.log", LineNum: 1, Window: -time.Second}); err == nil {
+		t.Errorf("expected error for negative Window")
+	}
+
+	// Negative Before
+	if _, err := s.GetContext(ContextRequest{File: "a/app.log", LineNum: 1, Before: -1}); err == nil {
+		t.Errorf("expected error for negative Before")
+	}
+
+	// Negative After
+	if _, err := s.GetContext(ContextRequest{File: "a/app.log", LineNum: 1, After: -1}); err == nil {
+		t.Errorf("expected error for negative After")
+	}
+
+	// Ambiguous basename
+	if _, err := s.GetContext(ContextRequest{File: "app.log", LineNum: 1}); err == nil {
+		t.Errorf("expected error for ambiguous basename")
+	}
+
+	// Valid request
+	ctx, err := s.GetContext(ContextRequest{File: "a/app.log", LineNum: 1})
+	if err != nil {
+		t.Fatalf("GetContext failed: %v", err)
+	}
+	if ctx.Target == nil || ctx.Target.RelPath != "a/app.log" {
+		t.Fatalf("unexpected target: %+v", ctx.Target)
+	}
+}
+
+func TestAggregateCamelCaseNullAndSeverityNormalize(t *testing.T) {
+	dir := t.TempDir()
+	writeJSONLFile(t, dir, "app.jsonl", []map[string]interface{}{
+		{"timestamp": "2025-05-01T10:00:00Z", "level": "warn", "camelCaseKey": "alpha", "message": "m1"},
+		{"timestamp": "2025-05-01T10:00:01Z", "level": "warn", "camelCaseKey": nil, "message": "m2"},
+		{"timestamp": "2025-05-01T10:00:02Z", "level": "error", "message": "m3"},
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	// Aggregate by camelCaseKey
+	for _, groupBy := range []string{"field:camelCaseKey", "FIELD:camelCaseKey"} {
+		res, err := s.Aggregate(AggregateRequest{GroupBy: groupBy})
+		if err != nil {
+			t.Fatalf("Aggregate %s failed: %v", groupBy, err)
+		}
+		if res.TotalMatched != 3 {
+			t.Fatalf("Aggregate %s total matched expected 3 got %d", groupBy, res.TotalMatched)
+		}
+		var alphaCount, unknownCount int
+		for _, b := range res.Buckets {
+			switch b.Key {
+			case "alpha":
+				alphaCount = b.Count
+			case "(unknown)":
+				unknownCount = b.Count
+			case "<nil>":
+				t.Fatalf("unexpected bucket key <nil>")
+			}
+		}
+		if alphaCount != 1 || unknownCount != 2 {
+			t.Fatalf("Aggregate %s bucket counts expected alpha=1 unknown=2 got alpha=%d unknown=%d", groupBy, alphaCount, unknownCount)
+		}
+	}
+
+	// Query severity normalization: warning -> warn
+	qr, err := s.Query(QueryFilter{FieldEquals: map[string]string{"level": "warning"}})
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if qr.TotalMatches != 2 {
+		t.Fatalf("Query severity normalization expected 2 matches got %d", qr.TotalMatches)
+	}
+}
