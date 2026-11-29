@@ -30,17 +30,17 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 ---
 
 ## Checkpoint 3: Streaming Byte-Offset Store & Deterministic Query Engine (`internal/store`)
-- [ ] Implement `internal/store/store.go`:
+- [x] Implement `internal/store/store.go`:
   - Single-file and recursive directory log file discovery (filtering out binary files and hidden directories).
   - Resizable streaming line reader (using `bufio.Reader`) that records exact byte offsets (`Offset int64`, `Length uint32`) and line numbers (`LineNum uint32`).
   - Compact in-memory index entry (`CompactEntry`: `FileID`, `LineNum`, `ByteOffset`, `ByteLen`, `TimestampNano`, `Severity`) plus `os.File.ReadAt` random-access line loader and on-demand parser.
   - Stratified/reservoir sampling buffer so schema discovery works rapidly even on multi-GB files without retaining every parsed `map[string]any` in memory.
-- [ ] Implement `internal/store/query.go`:
+- [x] Implement `internal/store/query.go`:
   - `Overview()`: Per-file and global line counts, format breakdown, min/max timestamps, and severity distribution.
   - `Query(QueryFilter)`: Filter by time window (`StartTime`, `EndTime`), file glob/name, severity set, field key/value predicates, and substring/regex search with pagination (`Limit`, `Offset`).
   - `Aggregate(AggregateRequest)`: Group and count by `severity`, `file`, `service`, `host`, `field:<key>`, or `time_bucket` (`1m`, `5m`, `15m`, `1h`, `1d`).
   - `GetContext(ContextRequest)`: Retrieve `±N` lines around `file:line` or all cross-file events within `±Δt` of a target timestamp.
-- [ ] Write unit and large-file scale tests in `internal/store/store_test.go` (including a 100k+ line synthetic benchmark/test).
+- [x] Write unit and large-file scale tests in `internal/store/store_test.go` (including a 100k+ line synthetic benchmark/test).
 - **Verification**: `go test ./internal/store/... -v`
 
 ---

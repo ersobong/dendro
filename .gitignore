@@ -6,6 +6,12 @@ dendro
 .dendro.json
 *.local.json
 
+# Local Antigravity agent/subagent configuration (keep out of public codebase)
+AGENTS.md
+GEMINI.md
+.agents/
+.agent/
+
 # OS / Editor artifacts
 .DS_Store
 *.swp
