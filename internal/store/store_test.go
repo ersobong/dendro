@@ -450,3 +450,25 @@ func BenchmarkQuery100K(b *testing.B) {
 		}
 	}
 }
+func TestReadRecordRFC3164RolloverModTime(t *testing.T) {
+	dir := t.TempDir()
+	p := writeSyslogRFC3164File(t, dir, "auth.log", []string{"Dec 31 23:59:59 myhost sshd[1]: rollover"})
+	modTime := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(p)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	rec, err := s.ReadRecord(s.Entries()[0])
+	if err != nil {
+		t.Fatalf("ReadRecord: %v", err)
+	}
+	if !rec.Record.HasTimestamp || rec.Record.Timestamp.Year() != 2025 {
+		t.Fatalf("Expected timestamp year 2025 got %v", rec.Record.Timestamp)
+	}
+}

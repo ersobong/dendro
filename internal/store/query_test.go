@@ -226,3 +226,57 @@ func TestAggregateCamelCaseNullAndSeverityNormalize(t *testing.T) {
 		t.Fatalf("Query severity normalization expected 2 matches got %d", qr.TotalMatches)
 	}
 }
+func TestQueryDirectoryGlobPattern(t *testing.T) {
+	dir := t.TempDir()
+	writeTextFile(t, dir, "sub/app.log", []string{"2025-05-01T10:00:00Z INFO sub1"})
+	writeTextFile(t, dir, "other/app.log", []string{"2025-05-01T10:00:01Z INFO other1"})
+	writeTextFile(t, dir, "sub/notes.txt", []string{"2025-05-01T10:00:02Z INFO note1"})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	qr, err := s.Query(QueryFilter{FilePattern: "sub/*.log"})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if qr.TotalMatches != 1 || qr.Records[0].RelPath != "sub/app.log" {
+		t.Fatalf("Expected 1 match sub/app.log got %d %v", qr.TotalMatches, qr.Records)
+	}
+
+	qr, err = s.Query(QueryFilter{FilePattern: "*/*.log"})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if qr.TotalMatches != 2 {
+		t.Fatalf("Expected 2 matches for */*.log got %d", qr.TotalMatches)
+	}
+}
+func TestAggregateBucketSizeIgnoredForNonTimeBucket(t *testing.T) {
+	dir := t.TempDir()
+	writeJSONLFile(t, dir, "app.jsonl", []map[string]interface{}{
+		{"severity": "info", "timestamp": "2025-05-01T10:00:00Z"},
+		{"severity": "error", "timestamp": "2025-05-01T10:00:00Z"},
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	res, err := s.Aggregate(AggregateRequest{GroupBy: "severity", BucketSize: "invalid"})
+	if err != nil {
+		t.Fatalf("Aggregate severity invalid bucket: %v", err)
+	}
+	if res.TotalMatched != 2 {
+		t.Fatalf("Expected 2 matched severity aggregate got %d", res.TotalMatched)
+	}
+
+	_, err = s.Aggregate(AggregateRequest{GroupBy: "time_bucket", BucketSize: "invalid"})
+	if err == nil {
+		t.Fatalf("Expected error for invalid time_bucket bucket size")
+	}
+}

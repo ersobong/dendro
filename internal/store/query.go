@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -94,9 +95,13 @@ func (s *Store) Aggregate(req AggregateRequest) (AggregateResult, error) {
 	}
 
 	// Parse bucket duration
-	bucketDur, err := parseBucketDuration(req.BucketSize)
-	if err != nil {
-		return AggregateResult{}, err
+	var bucketDur time.Duration
+	var err error
+	if strings.EqualFold(req.GroupBy, "time_bucket") {
+		bucketDur, err = parseBucketDuration(req.BucketSize)
+		if err != nil {
+			return AggregateResult{}, err
+		}
 	}
 
 	// Precompute file allowed and severity set
@@ -389,7 +394,7 @@ func (s *Store) GetContext(req ContextRequest) (ContextResult, error) {
 	}
 
 	// Line range mode
-	if req.File == "" || req.LineNum == 0 {
+	if reqFile == "" || req.LineNum == 0 {
 		return ContextResult{}, errors.New("file and line number required for line range mode")
 	}
 	before := 5
@@ -585,13 +590,19 @@ func matchesFilePattern(relPath, pattern string) bool {
 	if len(pattern) == 0 {
 		return true
 	}
-	if ok, err := filepath.Match(pattern, relPath); err == nil && ok {
-	}
-	// Try on base name
-	if ok, err := filepath.Match(pattern, filepath.Base(relPath)); err == nil && ok {
+	if ok, err := path.Match(pattern, relPath); err == nil && ok {
 		return true
 	}
-	// Fallback to case-insensitive substring
+	if ok, err := filepath.Match(pattern, relPath); err == nil && ok {
+		return true
+	}
+	base := filepath.Base(relPath)
+	if ok, err := path.Match(pattern, base); err == nil && ok {
+		return true
+	}
+	if ok, err := filepath.Match(pattern, base); err == nil && ok {
+		return true
+	}
 	return strings.Contains(strings.ToLower(relPath), strings.ToLower(pattern))
 }
 

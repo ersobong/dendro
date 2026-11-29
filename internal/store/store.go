@@ -363,7 +363,10 @@ func (s *Store) ReadRawLine(entry CompactEntry) (string, error) {
 	if entry.ByteLen == 0 {
 		return "", nil
 	}
-	buf := make([]byte, entry.ByteLen)
+	if uint64(entry.ByteLen) > math.MaxInt32 {
+		return "", fmt.Errorf("line byte length %d exceeds max", entry.ByteLen)
+	}
+	buf := make([]byte, int(entry.ByteLen))
 	n, err := f.ReadAt(buf, entry.ByteOffset)
 	if err != nil && err != io.EOF {
 		return "", err
