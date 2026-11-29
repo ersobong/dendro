@@ -112,7 +112,7 @@ dendro/
 ---
 
 ## 4. Coding & Testing Standards
-- **Standard Formatting & Linting**: `gofmt` and `go vet ./...` must pass with zero warnings.
+- **Standard Formatting & Linting**: `gofmt -s -w .` (`test -z "$(gofmt -s -l .)"`) and `go vet ./...` must pass with zero warnings.
 - **Unit & Integration Tests**:
   - Every package under `internal/` must have comprehensive table-driven unit tests (`*_test.go`).
   - LLM interactions (`internal/llm`, `internal/schema`, `internal/agent`) must be tested against deterministic `httptest.Server` mock OpenAI servers so `go test ./...` passes offline in milliseconds, plus optional live integration checks against the configured provider endpoint when available.
