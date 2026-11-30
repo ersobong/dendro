@@ -69,15 +69,15 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 ---
 
 ## Checkpoint 6: CLI Commands, Interactive REPL & Sample Fixtures (`internal/cli`, `cmd/dendro`, `testdata/`)
-- [ ] Create realistic sample log fixtures in `testdata/`:
+- [x] Create realistic sample log fixtures in `testdata/`:
   - `testdata/syslog/auth.log` (RFC 3164 BSD syslog)
   - `testdata/syslog/gateway.log` (RFC 5424 syslog with structured data)
   - `testdata/jsonl/api_server.jsonl` (JSONL with custom/opaque fields like `req_dur_ms`, `x_trace_id`, `uid`, `upstream_addr`)
   - `testdata/mixed/` (directory combining syslog + JSONL with overlapping timestamps for cross-file correlation).
-- [ ] Implement `internal/cli` & `cmd/dendro/main.go`:
+- [x] Implement `internal/cli` & `cmd/dendro/main.go`:
   - `dendro inspect <path> [--no-llm] [--json]`
   - `dendro ask <path> "<question>"`
   - `dendro chat <path>` (interactive REPL with `/schema`, `/overview`, `/files`, `/help`, `/quit`).
-- [ ] Write CLI integration tests and README documentation.
-- [ ] Run full test suite (`go test -race ./...`, `go vet ./...`) and perform a live test against the active local `.dendro.json` endpoint (if online).
+- [x] Write CLI integration tests and README documentation.
+- [x] Run full test suite (`go test -race ./...`, `go vet ./...`) and perform a live test against the active local `.dendro.json` endpoint (if online).
 - **Verification**: `go test -race ./... && go vet ./... && go build -o bin/dendro ./cmd/dendro`

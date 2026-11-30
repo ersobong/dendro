@@ -1,0 +1,10 @@
+{"ts":"2026-11-27T18:15:00Z","level":"info","msg":"User login successful","http":{"request":{"method":"GET","path":"/v1/users"},"status_code":200},"uid":"usr_100","x_trace_id":"tr-9041"}
+{"ts":"2026-11-27T18:15:01Z","level":"info","msg":"Order created","http":{"request":{"method":"POST","path":"/v1/orders"},"status_code":201},"uid":"usr_101","x_trace_id":"tr-9041"}
+{"ts":"2026-11-27T18:15:02Z","level":"info","msg":"Item list retrieved","http":{"request":{"method":"GET","path":"/v1/items"},"status_code":200},"uid":"usr_102","x_trace_id":"tr-9042"}
+{"ts":"2026-11-27T18:15:03Z","level":"info","msg":"Order created","http":{"request":{"method":"POST","path":"/v1/orders"},"status_code":200},"uid":"usr_103","x_trace_id":"tr-9042"}
+{"ts":"2026-11-27T18:15:04Z","level":"info","msg":"User login successful","http":{"request":{"method":"GET","path":"/v1/users"},"status_code":200},"uid":"usr_104","x_trace_id":"tr-9043"}
+{"ts":"2026-11-27T18:15:05Z","level":"info","msg":"Order created","http":{"request":{"method":"POST","path":"/v1/orders"},"status_code":200},"uid":"usr_105","x_trace_id":"tr-9043"}
+{"ts":"2026-11-27T18:15:06Z","level":"error","msg":"DB connection timeout","http":{"request":{"method":"POST","path":"/v1/orders"},"status_code":504},"uid":"usr_441","x_trace_id":"tr-9042","req_dur_ms":5012,"upstream_addr":"pg-primary:5432"}
+{"ts":"2026-11-27T18:15:07Z","level":"info","msg":"Order created","http":{"request":{"method":"POST","path":"/v1/orders"},"status_code":200},"uid":"usr_106","x_trace_id":"tr-9042"}
+{"ts":"2026-11-27T18:15:08Z","level":"info","msg":"User login successful","http":{"request":{"method":"GET","path":"/v1/users"},"status_code":200},"uid":"usr_107","x_trace_id":"tr-9044"}
+{"ts":"2026-11-27T18:15:09Z","level":"info","msg":"Order created","http":{"request":{"method":"POST","path":"/v1/orders"},"status_code":200},"uid":"usr_108","x_trace_id":"tr-9044"}

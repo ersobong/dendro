@@ -1,0 +1,9 @@
+Nov 27 18:15:00 host1 sshd[12345]: Accepted password for alice from 203.0.113.10 port 22 ssh2
+Nov 27 18:15:01 host1 sshd[12346]: Failed password for user=deploy from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:02 host1 sshd[12347]: Failed password for user=deploy from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:03 host1 sshd[12348]: Failed password for user=deploy from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:04 host1 sshd[12349]: Accepted password for bob from 203.0.113.20 port 22 ssh2
+Nov 27 18:15:05 host1 sudo[12350]: alice : TTY=pts/0 ; PWD=/home/alice ; USER=alice ; COMMAND=/usr/bin/ls
+Nov 27 18:15:06 host1 sshd[12351]: Accepted password for charlie from 203.0.113.30 port 22 ssh2
+Nov 27 18:15:07 host1 sshd[12352]: Accepted password for dave from 203.0.113.40 port 22 ssh2
+Nov 27 18:15:08 host1 sshd[12353]: Accepted password for eve from 203.0.113.50 port 22 ssh2

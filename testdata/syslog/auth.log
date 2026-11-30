@@ -1,0 +1,12 @@
+Nov 27 18:15:00 bastion-01 sshd[1201]: Accepted publickey for alice from 203.0.113.10 port 22 ssh2
+Nov 27 18:15:05 bastion-01 sshd[1202]: Failed password for invalid user admin from 203.0.113.5 port 22 ssh2
+Nov 27 18:15:10 bastion-01 sshd[1203]: Failed password for user bob from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:15 bastion-01 sshd[1204]: Accepted password for charlie from 203.0.113.20 port 22 ssh2
+Nov 27 18:15:20 bastion-01 sshd[1205]: PAM authentication failure for user dave from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:25 bastion-01 sshd[1206]: Accepted publickey for eve from 203.0.113.30 port 22 ssh2
+Nov 27 18:15:30 bastion-01 sshd[1207]: Failed password for user frank from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:35 bastion-01 sshd[1208]: Accepted password for grace from 203.0.113.40 port 22 ssh2
+Nov 27 18:15:40 bastion-01 sudo[1209]: root : TTY=pts/0 ; PWD=/home/root ; USER=root ; COMMAND=/usr/bin/ls
+Nov 27 18:15:45 bastion-01 sshd[1210]: Accepted publickey for heidi from 203.0.113.50 port 22 ssh2
+Nov 27 18:15:50 bastion-01 sshd[1211]: Failed password for user ivan from 203.0.113.45 port 22 ssh2
+Nov 27 18:15:55 bastion-01 sshd[1212]: Accepted password for judy from 203.0.113.60 port 22 ssh2

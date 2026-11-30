@@ -1,0 +1,317 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+
+	"dendro/internal/agent"
+	"dendro/internal/config"
+	"dendro/internal/llm"
+	"dendro/internal/schema"
+	"dendro/internal/store"
+)
+
+// Version of the dendro CLI.
+const Version = "0.1.0"
+
+// Run executes the dendro CLI with the provided arguments and I/O streams.
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	flags, pos := splitFlagsAndArgs(args)
+
+	var overrides config.FlagOverrides
+	var showVersion bool
+	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	config.BindFlags(fs, &overrides)
+	fs.BoolVar(&showVersion, "version", false, "Show version")
+	if err := fs.Parse(flags); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(stdout, usage())
+			return nil
+		}
+		return fmt.Errorf("failed to parse flags: %w", err)
+	}
+	if showVersion {
+		fmt.Fprintln(stdout, Version)
+		return nil
+	}
+
+	if len(pos) > 0 {
+		switch strings.ToLower(pos[0]) {
+		case "help":
+			fmt.Fprintln(stdout, usage())
+			return nil
+		case "version":
+			fmt.Fprintln(stdout, Version)
+			return nil
+		}
+	}
+
+	cfg, err := config.Load(overrides)
+	if err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+
+	if len(pos) == 0 {
+		fmt.Fprintln(stderr, "no subcommand provided")
+		fmt.Fprintln(stderr, usage())
+		return errors.New("no subcommand provided")
+	}
+
+	cmd := strings.ToLower(pos[0])
+	switch cmd {
+	case "inspect":
+		return runInspect(ctx, pos, cfg, stdout, stderr)
+	case "ask":
+		return runAsk(ctx, pos, cfg, stdout)
+	case "chat":
+		return runChat(ctx, pos, cfg, stdin, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown subcommand: %s\n", cmd)
+		fmt.Fprintln(stderr, usage())
+		return fmt.Errorf("unknown subcommand: %s", cmd)
+	}
+}
+
+// splitFlagsAndArgs separates flag tokens from positional arguments.
+func splitFlagsAndArgs(args []string) ([]string, []string) {
+	var flags []string
+	var pos []string
+	valueFlags := map[string]bool{
+		"config":    true,
+		"base-url":  true,
+		"model":     true,
+		"api-key":   true,
+		"timeout":   true,
+		"max-turns": true,
+	}
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if idx := strings.IndexByte(name, '='); idx >= 0 {
+				name = name[:idx]
+			}
+			hasEq := strings.Contains(a, "=")
+			if !hasEq && valueFlags[name] && i+1 < len(args) {
+				flags = append(flags, args[i+1])
+				i++
+			}
+			i++
+			continue
+		}
+		pos = append(pos, a)
+		i++
+	}
+	return flags, pos
+}
+
+func usage() string {
+	return `Usage: dendro <command> [options] [args]
+
+Commands:
+  inspect <path> [--no-llm] [--json]   Inspect log dataset at <path>
+  ask <path> <question> [--json]       Ask a question about logs at <path>
+  chat <path>                          Interactive chat session
+
+Options:
+  --config <path>      Path to JSON configuration file
+  --base-url <url>     Base URL for LLM API
+  --model <model>      LLM model identifier
+  --api-key <key>      API key for LLM API
+  --timeout <seconds>  HTTP timeout for LLM requests
+  --max-turns <n>      Maximum tool-calling turns per query
+  --no-llm             Disable LLM usage for deterministic-only inspection
+  --json               Emit machine-readable JSON output
+  -h, --help           Show this help message
+  --version            Show version`
+}
+
+// runInspect handles the inspect subcommand.
+func runInspect(ctx context.Context, pos []string, cfg config.Config, stdout, stderr io.Writer) error {
+	if len(pos) < 2 {
+		return errors.New("inspect requires a path argument")
+	}
+	if len(pos) > 2 {
+		return fmt.Errorf("inspect accepts a single path argument, got %d", len(pos)-1)
+	}
+	path := pos[1]
+	st, err := store.Open(path)
+	if err != nil {
+		return fmt.Errorf("failed to open store: %w", err)
+	}
+	defer st.Close()
+
+	ov := st.Overview()
+	rep := schema.ProfileStore(st)
+
+	if !cfg.NoLLM {
+		enriched, err := schema.EnrichWithLLM(ctx, rep, st.Samples(), llm.NewClient(cfg))
+		rep = enriched
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: LLM schema enrichment failed: %v\n", err)
+		}
+	}
+
+	if cfg.JSONOutput {
+		out := struct {
+			Overview store.OverviewReport `json:"overview"`
+			Schema   schema.SchemaReport  `json:"schema"`
+		}{Overview: ov, Schema: rep}
+		b, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal JSON: %w", err)
+		}
+		fmt.Fprintln(stdout, string(b))
+		return nil
+	}
+
+	printOverview(stdout, ov)
+	fmt.Fprintln(stdout)
+	printFiles(stdout, ov.Files)
+	fmt.Fprintln(stdout)
+	printSchema(stdout, rep)
+	return nil
+}
+
+// runAsk handles the ask subcommand.
+func runAsk(ctx context.Context, pos []string, cfg config.Config, stdout io.Writer) error {
+	if cfg.NoLLM {
+		return errors.New("--no-llm cannot be used with 'ask'")
+	}
+	if len(pos) < 3 {
+		return errors.New("ask requires a path and a question")
+	}
+	path := pos[1]
+	question := strings.TrimSpace(strings.Join(pos[2:], " "))
+	if question == "" {
+		return errors.New("question cannot be empty")
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		return fmt.Errorf("failed to open store: %w", err)
+	}
+	defer st.Close()
+
+	client := llm.NewClient(cfg)
+	ag, err := agent.New(st, client, agent.AgentOptions{MaxTurns: cfg.MaxTurns})
+	if err != nil {
+		return fmt.Errorf("failed to create agent: %w", err)
+	}
+
+	res, err := ag.Ask(ctx, question)
+	if err != nil {
+		return fmt.Errorf("ask failed: %w", err)
+	}
+
+	if cfg.JSONOutput {
+		b, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal JSON: %w", err)
+		}
+		fmt.Fprintln(stdout, string(b))
+		return nil
+	}
+
+	fmt.Fprintln(stdout, res.Answer)
+	return nil
+}
+
+// runChat handles the chat subcommand.
+func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Reader, stdout, stderr io.Writer) error {
+	if cfg.NoLLM {
+		return errors.New("--no-llm cannot be used with 'chat'")
+	}
+	if cfg.JSONOutput {
+		return errors.New("--json cannot be used with 'chat'")
+	}
+	if len(pos) < 2 {
+		return errors.New("chat requires a path argument")
+	}
+	if len(pos) > 2 {
+		return fmt.Errorf("chat accepts a single path argument, got %d", len(pos)-1)
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	path := pos[1]
+	st, err := store.Open(path)
+	if err != nil {
+		return fmt.Errorf("failed to open store: %w", err)
+	}
+	defer st.Close()
+
+	ov := st.Overview()
+	rep := schema.ProfileStore(st)
+
+	client := llm.NewClient(cfg)
+	ag, err := agent.New(st, client, agent.AgentOptions{
+		MaxTurns: cfg.MaxTurns,
+		Schema:   &rep,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create agent: %w", err)
+	}
+
+	fmt.Fprintln(stdout, "Dendro chat session")
+	fmt.Fprintf(stdout, "  Files: %d, Lines: %d, Model: %s\n", ov.TotalFiles, ov.TotalLines, cfg.Model)
+	fmt.Fprintln(stdout, "  Type /help for commands")
+
+	reader := bufio.NewReader(stdin)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		fmt.Fprint(stdout, "dendro> ")
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && readErr != io.EOF {
+			return fmt.Errorf("failed to read input: %w", readErr)
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "/") {
+				switch strings.ToLower(trimmed) {
+				case "/help":
+					fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /reset, /help, /quit")
+				case "/overview":
+					printOverview(stdout, ov)
+				case "/files":
+					printFiles(stdout, ov.Files)
+				case "/schema":
+					printSchema(stdout, rep)
+				case "/model":
+					fmt.Fprintf(stdout, "BaseURL: %s, Model: %s\n", cfg.BaseURL, cfg.Model)
+				case "/reset":
+					ag.ResetHistory()
+					fmt.Fprintln(stdout, "History reset.")
+				case "/quit", "/exit":
+					return nil
+				default:
+					fmt.Fprintf(stderr, "unknown command: %s\n", trimmed)
+				}
+			} else {
+				res, askErr := ag.Ask(ctx, trimmed)
+				if askErr != nil {
+					fmt.Fprintf(stderr, "error: %v\n", askErr)
+				} else {
+					fmt.Fprintln(stdout, res.Answer)
+				}
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+	}
+}
