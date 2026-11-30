@@ -1,6 +1,6 @@
 # Binaries
 bin/
-dendro
+/dendro
 
 # Local machine configuration (contains personal/LAN endpoints & keys)
 .dendro.json

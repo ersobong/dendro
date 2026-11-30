@@ -1,0 +1,10 @@
+<86>1 2026-11-27T18:15:00Z host1 gateway[12345] - - [meta trace_id="tr-9041" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:01Z host1 gateway[12346] - - [meta trace_id="tr-9041" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:02Z host1 gateway[12347] - - [meta trace_id="tr-9042" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:03Z host1 gateway[12348] - - [meta trace_id="tr-9042" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:04Z host1 gateway[12349] - - [meta trace_id="tr-9043" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:05Z host1 gateway[12350] - - [meta trace_id="tr-9043" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:06Z host1 gateway[12351] - - [meta trace_id="tr-9042" region="us-east"] Upstream latency warning
+<86>1 2026-11-27T18:15:07Z host1 gateway[12352] - - [meta trace_id="tr-9042" region="us-east"] 504 Gateway Timeout
+<86>1 2026-11-27T18:15:08Z host1 gateway[12353] - - [meta trace_id="tr-9044" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:09Z host1 gateway[12354] - - [meta trace_id="tr-9044" region="us-east"] 200 OK

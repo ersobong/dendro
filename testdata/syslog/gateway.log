@@ -1,0 +1,12 @@
+<86>1 2026-11-27T18:15:00Z bastion-01 gateway[2001] - - [meta trace_id="tr-9001" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:01Z bastion-01 gateway[2002] - - [meta trace_id="tr-9001" region="us-east"] 504 Gateway Timeout
+<86>1 2026-11-27T18:15:02Z bastion-01 gateway[2003] - - [meta trace_id="tr-9002" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:03Z bastion-01 gateway[2004] - - [meta trace_id="tr-9002" region="us-east"] 504 Gateway Timeout
+<86>1 2026-11-27T18:15:04Z bastion-01 gateway[2005] - - [meta trace_id="tr-9003" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:05Z bastion-01 gateway[2006] - - [meta trace_id="tr-9003" region="us-east"] 504 Gateway Timeout
+<86>1 2026-11-27T18:15:06Z bastion-01 gateway[2007] - - [meta trace_id="tr-9004" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:07Z bastion-01 gateway[2008] - - [meta trace_id="tr-9004" region="us-east"] 504 Gateway Timeout
+<86>1 2026-11-27T18:15:08Z bastion-01 gateway[2009] - - [meta trace_id="tr-9005" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:09Z bastion-01 gateway[2010] - - [meta trace_id="tr-9005" region="us-east"] 504 Gateway Timeout
+<86>1 2026-11-27T18:15:10Z bastion-01 gateway[2011] - - [meta trace_id="tr-9006" region="us-east"] 200 OK
+<86>1 2026-11-27T18:15:11Z bastion-01 gateway[2012] - - [meta trace_id="tr-9006" region="us-east"] 504 Gateway Timeout

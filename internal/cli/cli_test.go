@@ -1,0 +1,296 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"dendro/internal/agent"
+	"dendro/internal/llm"
+)
+
+// helper to run CLI and capture outputs
+func runCLI(t *testing.T, args []string, stdin io.Reader) (string, string, error) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	err := Run(context.Background(), args, stdin, &outBuf, &errBuf)
+	return outBuf.String(), errBuf.String(), err
+}
+
+// Test inspect command with no-llm flag and human output
+func TestInspectNoLLMHuman(t *testing.T) {
+	tests := [][]string{{"inspect", "../../testdata/mixed", "--no-llm"}, {"inspect", "--no-llm", "../../testdata/mixed"}}
+	for _, args := range tests {
+		out, errOut, err := runCLI(t, args, nil)
+		if err != nil {
+			t.Fatalf("cli.Run returned error: %v", err)
+		}
+		if errOut != "" {
+			t.Fatalf("stderr should be empty, got: %s", errOut)
+		}
+		if !strings.Contains(out, "Overview:") || !strings.Contains(out, "Files:") || !strings.Contains(out, "Canonical Fields:") || !strings.Contains(out, "Dynamic Fields:") {
+			t.Fatalf("output missing expected sections: %s", out)
+		}
+	}
+}
+
+// Test inspect command with no-llm flag and JSON output
+func TestInspectNoLLMJSON(t *testing.T) {
+	out, errOut, err := runCLI(t, []string{"inspect", "../../testdata/mixed", "--no-llm", "--json"}, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	var resp struct {
+		Overview interface{} `json:"overview"`
+		Schema   interface{} `json:"schema"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to unmarshal JSON output: %v", err)
+	}
+	if resp.Overview == nil || resp.Schema == nil {
+		t.Fatalf("JSON output missing overview or schema: %s", out)
+	}
+}
+
+// Test inspect command with LLM enrichment via mock server
+func TestInspectWithLLMEnrichment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: `{"x_trace_id":{"inferred_meaning":"Distributed request trace identifier","semantic_type":"trace_id","confidence":"high","evidence":"tr-9042"}}`}}}}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	args := []string{"inspect", "../../testdata/mixed", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	if !strings.Contains(out, "inferred_by: llm") {
+		t.Fatalf("output missing enriched field indicator: %s", out)
+	}
+}
+
+// Test inspect command with LLM enrichment and JSON output
+func TestInspectWithLLMEnrichmentJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: `{"x_trace_id":{"inferred_meaning":"Distributed request trace identifier","semantic_type":"trace_id","confidence":"high","evidence":"tr-9042"}}`}}}}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	args := []string{"inspect", "../../testdata/mixed", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model", "--json"}
+	out, errOut, err := runCLI(t, args, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	var resp struct {
+		Overview interface{} `json:"overview"`
+		Schema   interface{} `json:"schema"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to unmarshal JSON output: %v", err)
+	}
+	schemaMap, ok := resp.Schema.(map[string]interface{})
+	if !ok {
+		t.Fatalf("schema not a map: %v", resp.Schema)
+	}
+	dyn, ok := schemaMap["dynamic_fields"].([]interface{})
+	if !ok || len(dyn) == 0 {
+		t.Fatalf("dynamic_fields missing or empty: %v", schemaMap["dynamic_fields"])
+	}
+	found := false
+	for _, f := range dyn {
+		m, ok := f.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if val, ok := m["inferred_by"]; ok && val == "llm" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("no field with inferred_by llm found: %v", dyn)
+	}
+}
+
+// Test inspect graceful degradation when LLM server is unreachable
+func TestInspectGracefulDegradation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+
+	args := []string{"inspect", "../../testdata/mixed", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if !strings.Contains(errOut, "warning: LLM schema enrichment failed") {
+		t.Fatalf("stderr should contain warning, got: %s", errOut)
+	}
+	if !strings.Contains(out, "Overview:") {
+		t.Fatalf("stdout missing overview after degradation: %s", out)
+	}
+}
+
+// Test ask command with tool-calling mock server
+func TestAskToolCalling(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		turn := int(calls.Add(1))
+		var resp llm.ChatResponse
+		switch turn {
+		case 1:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{ToolCalls: []llm.ToolCall{{ID: "tc1", Type: "function", Function: llm.FunctionCall{Name: "get_log_overview", Arguments: "{}"}}, {ID: "tc2", Type: "function", Function: llm.FunctionCall{Name: "get_inferred_schema", Arguments: "{\"category\":\"all\"}"}}}}}}}
+		case 2:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{ToolCalls: []llm.ToolCall{{ID: "tc3", Type: "function", Function: llm.FunctionCall{Name: "query_logs", Arguments: "{\"severities\":[\"ERROR\"]}"}}, {ID: "tc4", Type: "function", Function: llm.FunctionCall{Name: "get_log_context", Arguments: "{\"timestamp\":\"2026-11-27T18:15:06Z\",\"window\":\"2s\"}"}}}}}}}
+		default:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Repeated failed auth from 203.0.113.45 at [auth.log:2], followed by DB timeout for tr-9042 at [api_server.jsonl:7] and 504 at [gateway.log:8]."}}}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	args := []string{"ask", "../../testdata/mixed", "Why did requests fail?", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	if !strings.Contains(out, "[auth.log:2]") || !strings.Contains(out, "[gateway.log:8]") {
+		t.Fatalf("output missing citations: %s", out)
+	}
+
+	// JSON output
+	calls.Store(0)
+	argsJSON := []string{"ask", "../../testdata/mixed", "Why did requests fail?", "--json", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	outJSON, errOutJSON, err := runCLI(t, argsJSON, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOutJSON != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOutJSON)
+	}
+	var res agent.AnswerResult
+	if err := json.Unmarshal([]byte(outJSON), &res); err != nil {
+		t.Fatalf("failed to unmarshal JSON answer: %v", err)
+	}
+	if res.TurnsUsed < 2 || res.ToolCalls < 1 || !strings.Contains(res.Answer, "[auth.log:2]") {
+		t.Fatalf("answer result missing expected fields: %+v", res)
+	}
+}
+
+// Test chat REPL with scripted input
+func TestChatREPL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		turn := len(req.Messages)
+		var resp llm.ChatResponse
+		switch turn {
+		case 1:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Welcome"}}}}
+		case 2:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Trace tr-9042 hit upstream timeout at [gateway.log:8]."}}}}
+		default:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Goodbye"}}}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	input := strings.NewReader("/help\n/files\n/overview\n/schema\n/model\nWhat happened with tr-9042?\n/reset\n/quit\n")
+	args := []string{"chat", "../../testdata/mixed", "--base-url", srv.URL, "--api-key", "super-secret-test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, input)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	if strings.Contains(out, "super-secret-test-key") {
+		t.Fatalf("output contains API key: %s", out)
+	}
+	expected := []string{"/help", "/files", "/overview", "/schema", "/model", "Trace tr-9042", "/reset"}
+	for _, exp := range expected {
+		if !strings.Contains(out, exp) {
+			t.Fatalf("output missing expected substring %q: %s", exp, out)
+		}
+	}
+}
+
+// Test error cases
+func TestErrorCases(t *testing.T) {
+	// no args
+	_, _, err := runCLI(t, []string{}, nil)
+	if err == nil {
+		t.Fatalf("expected error for no args")
+	}
+	// unknown subcommand
+	_, _, err = runCLI(t, []string{"foo"}, nil)
+	if err == nil {
+		t.Fatalf("expected error for unknown subcommand")
+	}
+	// inspect missing path
+	_, _, err = runCLI(t, []string{"inspect"}, nil)
+	if err == nil {
+		t.Fatalf("expected error for inspect missing path")
+	}
+	// ask missing question
+	_, _, err = runCLI(t, []string{"ask", "../../testdata/mixed"}, nil)
+	if err == nil {
+		t.Fatalf("expected error for ask missing question")
+	}
+	// ask with --no-llm
+	_, _, err = runCLI(t, []string{"ask", "../../testdata/mixed", "q", "--no-llm"}, nil)
+	if err == nil {
+		t.Fatalf("expected error for ask with --no-llm")
+	}
+	// chat with --no-llm
+	_, _, err = runCLI(t, []string{"chat", "../../testdata/mixed", "--no-llm"}, nil)
+	if err == nil {
+		t.Fatalf("expected error for chat with --no-llm")
+	}
+	// help flag
+	out, _, err := runCLI(t, []string{"--help"}, nil)
+	if err != nil {
+		t.Fatalf("--help returned error: %v", err)
+	}
+	if !strings.Contains(out, "Usage:") {
+		t.Fatalf("--help output missing usage: %s", out)
+	}
+	// -h flag
+	out, _, err = runCLI(t, []string{"-h"}, nil)
+	if err != nil {
+		t.Fatalf("-h returned error: %v", err)
+	}
+	if !strings.Contains(out, "Usage:") {
+		t.Fatalf("-h output missing usage: %s", out)
+	}
+	// version flag
+	out, _, err = runCLI(t, []string{"--version"}, nil)
+	if err != nil {
+		t.Fatalf("--version returned error: %v", err)
+	}
+	if strings.TrimSpace(out) != Version {
+		t.Fatalf("--version output incorrect: %s", out)
+	}
+}

@@ -38,10 +38,10 @@ $ dendro ask <path> "<question>"
 
 # Interactive chat – REPL with commands
 $ dendro chat <path>
-# REPL commands: /schema, /overview, /files, /help, /quit
+# REPL commands: /overview, /files, /schema, /model, /reset, /help, /quit
 ```
 
-The `inspect`, `ask`, and `chat` commands are implemented progressively across tracks (see `conductor/tracks.md`).  The `--no-llm` flag makes inspection fully offline.
+All Track 001 CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
 
 ## Configuration & Precedence
 
@@ -85,7 +85,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── CONTRIBUTING.md
 ```
 
-> **Status**: `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, and `internal/agent` are implemented (Checkpoints 1–5); `internal/cli`, `cmd/dendro`, and `testdata/` are scheduled for Checkpoint 6.
+> **Status**: all 6 checkpoints of Track 001 are complete.
 
 ### Build, Format, Vet, Test
 
@@ -101,6 +101,12 @@ $ go test -v ./...
 
 # Build the binary
 $ go build -o bin/dendro ./cmd/dendro
+
+# Quickstart examples against testdata/mixed
+$ ./bin/dendro inspect testdata/mixed --no-llm
+$ ./bin/dendro inspect testdata/mixed
+$ ./bin/dendro ask testdata/mixed "Which trace_id experienced an upstream error or timeout, and what happened across the logs?"
+$ ./bin/dendro chat testdata/mixed
 ```
 
 For contribution guidelines, see the [CONTRIBUTING.md](CONTRIBUTING.md) file.  The project is licensed under the MIT license – see the [LICENSE](LICENSE) file.
