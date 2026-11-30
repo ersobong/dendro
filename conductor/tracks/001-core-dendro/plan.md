@@ -59,11 +59,11 @@ This plan breaks Track 001 into 6 sequential, testable checkpoints. Each checkpo
 ---
 
 ## Checkpoint 5: Tool-Calling Investigation Agent (`internal/agent`)
-- [ ] Implement `internal/agent/tools.go` & `agent.go`:
+- [x] Implement `internal/agent/tools.go` & `agent.go`:
   - Register the 5 deterministic log tools (`get_log_overview`, `get_inferred_schema`, `query_logs`, `aggregate_logs`, `get_log_context`) with JSON schemas compatible with OpenAI tool-calling and `gpt-oss-20b`.
   - Cap tool output sizes (default max 50 lines per `query_logs` call, max 500 chars per line preview) so multi-turn investigations always stay within the 64K context window.
   - Multi-turn conversation loop supporting both one-shot questions and persistent chat history for the REPL, requiring `[file:line]` citations in answers.
-- [ ] Write end-to-end agent tool-calling tests in `internal/agent/agent_test.go` using a mock OpenAI tool-calling server.
+- [x] Write end-to-end agent tool-calling tests in `internal/agent/agent_test.go` using a mock OpenAI tool-calling server.
 - **Verification**: `go test ./internal/agent/... -v`
 
 ---
