@@ -46,6 +46,10 @@ type AgentOptions struct {
 }
 
 // Agent orchestrates multi-turn tool-calling log investigations.
+// Agent maintains stateful conversation history and is intended for sequential use within a single session (not concurrent use across goroutines).
+//
+// Note: The Agent is not safe for concurrent use across goroutines; callers should ensure
+// sequential access to a single Agent instance.
 type Agent struct {
 	store    *store.Store
 	client   *llm.Client
@@ -122,10 +126,30 @@ func cloneSchemaReport(rep schema.SchemaReport) schema.SchemaReport {
 		out.TimestampLayouts = append([]string(nil), rep.TimestampLayouts...)
 	}
 	if rep.CanonicalFields != nil {
-		out.CanonicalFields = append([]schema.FieldProfile(nil), rep.CanonicalFields...)
+		out.CanonicalFields = make([]schema.FieldProfile, len(rep.CanonicalFields))
+		for i, fp := range rep.CanonicalFields {
+			cp := fp
+			if fp.Sources != nil {
+				cp.Sources = append([]string(nil), fp.Sources...)
+			}
+			if fp.SampleValues != nil {
+				cp.SampleValues = append([]string(nil), fp.SampleValues...)
+			}
+			out.CanonicalFields[i] = cp
+		}
 	}
 	if rep.DynamicFields != nil {
-		out.DynamicFields = append([]schema.FieldProfile(nil), rep.DynamicFields...)
+		out.DynamicFields = make([]schema.FieldProfile, len(rep.DynamicFields))
+		for i, fp := range rep.DynamicFields {
+			cp := fp
+			if fp.Sources != nil {
+				cp.Sources = append([]string(nil), fp.Sources...)
+			}
+			if fp.SampleValues != nil {
+				cp.SampleValues = append([]string(nil), fp.SampleValues...)
+			}
+			out.DynamicFields[i] = cp
+		}
 	}
 	return out
 }
@@ -163,6 +187,9 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 		}
 
 		choice := resp.Choices[0].Message
+		if strings.TrimSpace(choice.Role) == "" {
+			choice.Role = "assistant"
+		}
 		a.messages = append(a.messages, choice)
 
 		if len(choice.ToolCalls) == 0 {

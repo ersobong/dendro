@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -40,8 +41,8 @@ type toolFilterArgs struct {
 }
 
 func (a *Agent) execGetLogOverview(argsJSON string) (string, error) {
-	var args map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	var args struct{}
+	if err := decodeToolArgs(argsJSON, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments for get_log_overview: %w", err)
 	}
 	ov := a.store.Overview()
@@ -95,11 +96,31 @@ func (a *Agent) execGetLogOverview(argsJSON string) (string, error) {
 	return marshalCompactJSON(out)
 }
 
+func decodeToolArgs(argsJSON string, dst any) error {
+	trimmed := strings.TrimSpace(argsJSON)
+	if trimmed == "" || trimmed == "{}" {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
+}
+
 func (a *Agent) execGetInferredSchema(argsJSON string) (string, error) {
 	var args struct {
 		Category string `json:"category"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := decodeToolArgs(argsJSON, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments for get_inferred_schema: %w", err)
 	}
 	cat := strings.ToLower(strings.TrimSpace(args.Category))
@@ -125,22 +146,25 @@ func (a *Agent) execQueryLogs(argsJSON string) (string, error) {
 		Limit  int `json:"limit"`
 		Offset int `json:"offset"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := decodeToolArgs(argsJSON, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments for query_logs: %w", err)
 	}
-	filter, err := buildQueryFilter(args.toolFilterArgs)
+	filter, err := a.buildQueryFilter(args.toolFilterArgs)
 	if err != nil {
 		return "", err
 	}
 	limit := args.Limit
-	if limit <= 0 {
+	if limit < 0 {
+		return "", errors.New("limit must be >= 0")
+	}
+	if limit == 0 {
 		limit = DefaultQueryLimit
 	} else if limit > MaxQueryLimit {
 		limit = MaxQueryLimit
 	}
 	offset := args.Offset
 	if offset < 0 {
-		offset = 0
+		return "", errors.New("offset must be >= 0")
 	}
 	filter.Limit = limit
 	filter.Offset = offset
@@ -175,7 +199,7 @@ func (a *Agent) execAggregateLogs(argsJSON string) (string, error) {
 		BucketSize string `json:"bucket_size"`
 		TopN       int    `json:"top_n"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := decodeToolArgs(argsJSON, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments for aggregate_logs: %w", err)
 	}
 	groupBy := strings.TrimSpace(args.GroupBy)
@@ -187,12 +211,15 @@ func (a *Agent) execAggregateLogs(argsJSON string) (string, error) {
 		bucketSize = "1h"
 	}
 	topN := args.TopN
-	if topN <= 0 {
+	if args.TopN < 0 {
+		return "", errors.New("top_n must be >= 0")
+	}
+	if topN == 0 {
 		topN = DefaultAggregateTopN
 	} else if topN > MaxAggregateTopN {
 		topN = MaxAggregateTopN
 	}
-	filter, err := buildQueryFilter(args.toolFilterArgs)
+	filter, err := a.buildQueryFilter(args.toolFilterArgs)
 	if err != nil {
 		return "", err
 	}
@@ -229,11 +256,11 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 		Timestamp string `json:"timestamp"`
 		Window    string `json:"window"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := decodeToolArgs(argsJSON, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments for get_log_context: %w", err)
 	}
-	if args.LineNum < 0 {
-		return "", errors.New("line_num must be >= 0")
+	if args.LineNum < 0 || int64(args.LineNum) > math.MaxUint32 {
+		return "", fmt.Errorf("line_num must be between 0 and %d", uint32(math.MaxUint32))
 	}
 	before := DefaultContextLines
 	if args.Before != nil {
@@ -257,7 +284,7 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 	}
 	var ts time.Time
 	if strings.TrimSpace(args.Timestamp) != "" {
-		parsed, err := parseToolTimestamp(args.Timestamp)
+		parsed, err := a.parseToolTimestamp(args.Timestamp)
 		if err != nil {
 			return "", fmt.Errorf("invalid timestamp: %w", err)
 		}
@@ -282,12 +309,13 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 		After:     after,
 		Timestamp: ts,
 		Window:    win,
-		Limit:     MaxContextWindowResults,
+		Limit:     MaxContextWindowResults + 1,
 	})
 	if err != nil {
 		return "", err
 	}
-	if len(res.Records) > MaxContextWindowResults {
+	truncated := len(res.Records) > MaxContextWindowResults
+	if truncated {
 		res.Records = res.Records[:MaxContextWindowResults]
 	}
 	var target *formattedRecord
@@ -297,18 +325,20 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 	}
 	records := formatRecords(res.Records)
 	out := struct {
-		Target  *formattedRecord  `json:"target,omitempty"`
-		Count   int               `json:"count"`
-		Records []formattedRecord `json:"records"`
+		Target    *formattedRecord  `json:"target,omitempty"`
+		Count     int               `json:"count"`
+		Truncated bool              `json:"truncated,omitempty"`
+		Records   []formattedRecord `json:"records"`
 	}{
-		Target:  target,
-		Count:   len(records),
-		Records: records,
+		Target:    target,
+		Count:     len(records),
+		Truncated: truncated,
+		Records:   records,
 	}
 	return marshalCompactJSON(out)
 }
 
-func buildQueryFilter(args toolFilterArgs) (store.QueryFilter, error) {
+func (a *Agent) buildQueryFilter(args toolFilterArgs) (store.QueryFilter, error) {
 	var f store.QueryFilter
 	f.FilePattern = strings.TrimSpace(args.FilePattern)
 	f.FieldEquals = args.FieldEquals
@@ -317,14 +347,14 @@ func buildQueryFilter(args toolFilterArgs) (store.QueryFilter, error) {
 	f.Regex = args.Regex
 
 	if strings.TrimSpace(args.StartTime) != "" {
-		ts, err := parseToolTimestamp(args.StartTime)
+		ts, err := a.parseToolTimestamp(args.StartTime)
 		if err != nil {
 			return store.QueryFilter{}, fmt.Errorf("invalid start_time: %w", err)
 		}
 		f.StartTime = ts
 	}
 	if strings.TrimSpace(args.EndTime) != "" {
-		ts, err := parseToolTimestamp(args.EndTime)
+		ts, err := a.parseToolTimestamp(args.EndTime)
 		if err != nil {
 			return store.QueryFilter{}, fmt.Errorf("invalid end_time: %w", err)
 		}
@@ -332,19 +362,32 @@ func buildQueryFilter(args toolFilterArgs) (store.QueryFilter, error) {
 	}
 	for _, s := range args.Severities {
 		trimmed := strings.TrimSpace(s)
-		if trimmed != "" {
-			f.Severities = append(f.Severities, parser.NormalizeSeverity(trimmed))
+		if trimmed == "" {
+			continue
 		}
+		sev := parser.NormalizeSeverity(trimmed)
+		if sev == parser.SeverityUnknown && !strings.EqualFold(trimmed, "unknown") {
+			return store.QueryFilter{}, fmt.Errorf("invalid severity %q", s)
+		}
+		f.Severities = append(f.Severities, sev)
 	}
 	return f, nil
 }
 
-func parseToolTimestamp(raw string) (time.Time, error) {
+func (a *Agent) parseToolTimestamp(raw string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}, errors.New("empty timestamp")
 	}
-	ts, _, _, ok := parser.NewTimestampDetector(time.Now().UTC()).ParseValue(s)
+	ov := a.store.Overview()
+	refTime := ov.MaxTimestamp
+	if refTime.IsZero() {
+		refTime = ov.MinTimestamp
+	}
+	if refTime.IsZero() {
+		refTime = time.Now().UTC()
+	}
+	ts, _, _, ok := parser.NewTimestampDetector(refTime).ParseValue(s)
 	if !ok {
 		return time.Time{}, fmt.Errorf("unrecognized timestamp format %q", raw)
 	}
@@ -413,13 +456,44 @@ func truncateFields(fields map[string]any, maxRunes int) map[string]any {
 	}
 	out := make(map[string]any, len(fields))
 	for k, v := range fields {
-		if sv, ok := v.(string); ok {
-			out[k] = truncateRunes(sv, maxRunes)
-		} else {
-			out[k] = v
-		}
+		out[k] = truncateAny(v, maxRunes)
 	}
 	return out
+}
+
+func truncateAny(v any, maxRunes int) any {
+	switch tv := v.(type) {
+	case string:
+		return truncateRunes(tv, maxRunes)
+	case map[string]any:
+		if tv == nil {
+			return nil
+		}
+		if len(tv) == 0 {
+			return map[string]any{}
+		}
+		return truncateFields(tv, maxRunes)
+	case []any:
+		if tv == nil {
+			return nil
+		}
+		out := make([]any, len(tv))
+		for i, elem := range tv {
+			out[i] = truncateAny(elem, maxRunes)
+		}
+		return out
+	case []string:
+		if tv == nil {
+			return nil
+		}
+		out := make([]string, len(tv))
+		for i, s := range tv {
+			out[i] = truncateRunes(s, maxRunes)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func truncateRunes(s string, maxRunes int) string {

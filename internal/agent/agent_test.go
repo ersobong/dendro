@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -410,4 +411,201 @@ func TestAgentConversationMemoryAndRollback(t *testing.T) {
 			t.Fatalf("unexpected self-correction result: res=%+v err=%v", corrRes, err)
 		}
 	})
+}
+
+func TestYearlessRFC3164Timestamps(t *testing.T) {
+	st := setupTestStore(t, false)
+	ag, err := New(st, llm.NewClient(config.Config{BaseURL: "http://127.0.0.1:1"}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	qOut, err := ag.ExecuteTool("query_logs", `{"start_time":"May  1 10:00:01","end_time":"May  1 10:00:03"}`)
+	if err != nil {
+		t.Fatalf("query_logs yearless RFC 3164: %v", err)
+	}
+	var qRes struct {
+		TotalMatches int `json:"total_matches"`
+	}
+	if err := json.Unmarshal([]byte(qOut), &qRes); err != nil || qRes.TotalMatches != 3 {
+		t.Fatalf("expected 3 matches for 2025 May 1 10:00:01..03, got out=%s err=%v", qOut, err)
+	}
+
+	ctxOut, err := ag.ExecuteTool("get_log_context", `{"timestamp":"May  1 10:00:02","window":"2s"}`)
+	if err != nil {
+		t.Fatalf("get_log_context yearless RFC 3164: %v", err)
+	}
+	var ctxRes struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal([]byte(ctxOut), &ctxRes); err != nil || ctxRes.Count != 4 {
+		t.Fatalf("expected 4 context records for May 1 10:00:02 +-2s, got out=%s err=%v", ctxOut, err)
+	}
+}
+
+func TestDeepCopyIsolationAndEmptyRole(t *testing.T) {
+	st := setupTestStore(t, false)
+
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				Choices: []llm.Choice{{
+					Message: llm.Message{
+						Role:      "",
+						ToolCalls: []llm.ToolCall{{ID: "tc1", Type: "function", Function: llm.FunctionCall{Name: "get_log_overview", Arguments: "{}"}}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+			Choices: []llm.Choice{{
+				Message: llm.Message{Role: "   ", Content: "Done [api.jsonl:1]."},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	ag, err := New(st, llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	rep := ag.Schema()
+	mutated := false
+	for i := range rep.CanonicalFields {
+		if len(rep.CanonicalFields[i].SampleValues) > 0 && len(rep.CanonicalFields[i].Sources) > 0 {
+			origSample := rep.CanonicalFields[i].SampleValues[0]
+			origSource := rep.CanonicalFields[i].Sources[0]
+			rep.CanonicalFields[i].SampleValues[0] = "MUTATED"
+			rep.CanonicalFields[i].Sources[0] = "MUTATED"
+
+			rep2 := ag.Schema()
+			if rep2.CanonicalFields[i].SampleValues[0] != origSample || rep2.CanonicalFields[i].Sources[0] != origSource {
+				t.Fatalf("Schema() did not deep-copy CanonicalFields SampleValues/Sources")
+			}
+			mutated = true
+			break
+		}
+	}
+	if !mutated {
+		t.Fatalf("expected at least one CanonicalField with SampleValues and Sources")
+	}
+
+	dynMutated := false
+	for i := range rep.DynamicFields {
+		if len(rep.DynamicFields[i].SampleValues) > 0 && len(rep.DynamicFields[i].Sources) > 0 {
+			origSample := rep.DynamicFields[i].SampleValues[0]
+			origSource := rep.DynamicFields[i].Sources[0]
+			rep.DynamicFields[i].SampleValues[0] = "MUTATED"
+			rep.DynamicFields[i].Sources[0] = "MUTATED"
+
+			rep2 := ag.Schema()
+			if rep2.DynamicFields[i].SampleValues[0] != origSample || rep2.DynamicFields[i].Sources[0] != origSource {
+				t.Fatalf("Schema() did not deep-copy DynamicFields SampleValues/Sources")
+			}
+			dynMutated = true
+			break
+		}
+	}
+	if !dynMutated {
+		t.Fatalf("expected at least one DynamicField with SampleValues and Sources")
+	}
+
+	if _, err := ag.Ask(context.Background(), "Check overview"); err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+	hist := ag.History()
+	if len(hist) < 5 {
+		t.Fatalf("expected >=5 history messages, got %d", len(hist))
+	}
+	if hist[2].Role != "assistant" || hist[4].Role != "assistant" {
+		t.Fatalf("expected empty choice.Role to default to assistant, got %q and %q", hist[2].Role, hist[4].Role)
+	}
+	origSys := hist[0].Content
+	origToolName := hist[2].ToolCalls[0].Function.Name
+	hist[0].Content = "MUTATED"
+	hist[2].ToolCalls[0].Function.Name = "MUTATED"
+
+	hist2 := ag.History()
+	if hist2[0].Content != origSys || hist2[2].ToolCalls[0].Function.Name != origToolName {
+		t.Fatalf("History() did not return a defensive copy")
+	}
+}
+
+func TestToolValidationAndUnknownFields(t *testing.T) {
+	st := setupTestStore(t, false)
+	ag, err := New(st, llm.NewClient(config.Config{BaseURL: "http://127.0.0.1:1"}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := ag.Ask(context.Background(), "   "); err == nil {
+		t.Errorf("expected error for whitespace-only question")
+	}
+
+	badCalls := []struct {
+		name string
+		args string
+	}{
+		{"get_log_overview", `{"extra":true}`},
+		{"get_inferred_schema", `{"unknown":1}`},
+		{"query_logs", `{"unknown_param":1}`},
+		{"query_logs", `{"file":"auth.log"}`},
+		{"query_logs", `{}{}`},
+		{"aggregate_logs", `{"group_by":"severity","extra":1}`},
+		{"get_log_context", `{"file":"auth.log","line_num":1,"extra":1}`},
+		{"query_logs", `{"limit":-1}`},
+		{"query_logs", `{"offset":-1}`},
+		{"aggregate_logs", `{"group_by":"severity","top_n":-1}`},
+		{"get_log_context", `{"file":"auth.log","line_num":1,"before":-1}`},
+		{"get_log_context", `{"file":"auth.log","line_num":1,"after":-1}`},
+		{"get_log_context", `{"file":"auth.log","line_num":-1}`},
+		{"get_log_context", fmt.Sprintf(`{"file":"auth.log","line_num":%d}`, uint64(math.MaxUint32)+1)},
+		{"query_logs", `{"severities":["bogus_sev"]}`},
+	}
+	for _, tc := range badCalls {
+		if _, err := ag.ExecuteTool(tc.name, tc.args); err == nil {
+			t.Errorf("expected error for %s(%s)", tc.name, tc.args)
+		}
+	}
+}
+
+func TestTruncateFieldsRecursive(t *testing.T) {
+	longStr := strings.Repeat("x", MaxLinePreviewRunes+25)
+	in := map[string]any{
+		"nested": map[string]any{
+			"deep": longStr,
+		},
+		"list": []any{
+			longStr,
+			map[string]any{"inner": longStr},
+		},
+		"strs": []string{longStr},
+		"num":  42,
+	}
+	out := truncateFields(in, MaxLinePreviewRunes)
+
+	nested := out["nested"].(map[string]any)
+	if got := nested["deep"].(string); utf8.RuneCountInString(got) != MaxLinePreviewRunes || !strings.HasSuffix(got, "...") {
+		t.Errorf("nested string not truncated properly: len=%d", utf8.RuneCountInString(got))
+	}
+	list := out["list"].([]any)
+	if got := list[0].(string); utf8.RuneCountInString(got) != MaxLinePreviewRunes || !strings.HasSuffix(got, "...") {
+		t.Errorf("slice string not truncated properly: len=%d", utf8.RuneCountInString(got))
+	}
+	innerMap := list[1].(map[string]any)
+	if got := innerMap["inner"].(string); utf8.RuneCountInString(got) != MaxLinePreviewRunes || !strings.HasSuffix(got, "...") {
+		t.Errorf("slice nested map string not truncated properly: len=%d", utf8.RuneCountInString(got))
+	}
+	strs := out["strs"].([]string)
+	if got := strs[0]; utf8.RuneCountInString(got) != MaxLinePreviewRunes || !strings.HasSuffix(got, "...") {
+		t.Errorf("[]string element not truncated properly: len=%d", utf8.RuneCountInString(got))
+	}
+	if in["nested"].(map[string]any)["deep"].(string) != longStr {
+		t.Errorf("input map was mutated")
+	}
 }
