@@ -200,24 +200,23 @@ func TestAskToolCalling(t *testing.T) {
 
 // Test chat REPL with scripted input
 func TestChatREPL(t *testing.T) {
+	var requests [][]llm.Message
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req llm.ChatRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		turn := len(req.Messages)
+		requests = append(requests, req.Messages)
 		var resp llm.ChatResponse
-		switch turn {
-		case 1:
-			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Welcome"}}}}
-		case 2:
+		if len(requests) == 1 {
 			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Trace tr-9042 hit upstream timeout at [gateway.log:8]."}}}}
-		default:
-			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Goodbye"}}}}
+		} else {
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Auth failures came from 203.0.113.45 at [auth.log:2]."}}}}
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer srv.Close()
 
-	input := strings.NewReader("/help\n/files\n/overview\n/schema\n/model\nWhat happened with tr-9042?\n/reset\n/quit\n")
+	input := strings.NewReader("/help\n/files\n/overview\n/schema\n/model\nWhat happened with tr-9042?\n/reset\nWhat about auth.log?\n/quit\n")
 	args := []string{"chat", "../../testdata/mixed", "--base-url", srv.URL, "--api-key", "super-secret-test-key", "--model", "test-model"}
 	out, errOut, err := runCLI(t, args, input)
 	if err != nil {
@@ -226,14 +225,37 @@ func TestChatREPL(t *testing.T) {
 	if errOut != "" {
 		t.Fatalf("stderr should be empty, got: %s", errOut)
 	}
-	if strings.Contains(out, "super-secret-test-key") {
-		t.Fatalf("output contains API key: %s", out)
+	if strings.Contains(out, "super-secret-test-key") || strings.Contains(errOut, "super-secret-test-key") {
+		t.Fatalf("output leaked API key: %s", out)
 	}
-	expected := []string{"/help", "/files", "/overview", "/schema", "/model", "Trace tr-9042", "/reset"}
+	expected := []string{
+		"/quit",
+		"api_server.jsonl",
+		"gateway.log",
+		"auth.log",
+		"Total files: 3",
+		"Total lines: 29",
+		"Levels:",
+		"Canonical Fields:",
+		"Dynamic Fields:",
+		"x_trace_id",
+		"req_dur_ms",
+		srv.URL,
+		"test-model",
+		"Trace tr-9042 hit upstream timeout at [gateway.log:8].",
+		"History reset.",
+		"Auth failures came from 203.0.113.45 at [auth.log:2].",
+	}
 	for _, exp := range expected {
 		if !strings.Contains(out, exp) {
-			t.Fatalf("output missing expected substring %q: %s", exp, out)
+			t.Fatalf("output missing expected substring %q:\n%s", exp, out)
 		}
+	}
+	if len(requests) != 2 {
+		t.Fatalf("expected 2 LLM requests, got %d", len(requests))
+	}
+	if len(requests[1]) != 2 || requests[1][0].Role != "system" || requests[1][1].Role != "user" || requests[1][1].Content != "What about auth.log?" {
+		t.Fatalf("expected /reset to clear prior turns, got messages on request 2: %+v", requests[1])
 	}
 }
 

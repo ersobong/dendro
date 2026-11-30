@@ -8,14 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
-	"time"
 
 	"dendro/internal/agent"
 	"dendro/internal/config"
 	"dendro/internal/llm"
-	"dendro/internal/parser"
 	"dendro/internal/schema"
 	"dendro/internal/store"
 )
@@ -25,28 +22,24 @@ const Version = "0.1.0"
 
 // Run executes the dendro CLI with the provided arguments and I/O streams.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	// Separate flags from positional arguments.
 	flags, pos := splitFlagsAndArgs(args)
 
-	// Handle help and version flags before parsing.
-	for _, f := range flags {
-		if f == "-h" || f == "--help" {
+	var overrides config.FlagOverrides
+	var showVersion bool
+	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	config.BindFlags(fs, &overrides)
+	fs.BoolVar(&showVersion, "version", false, "Show version")
+	if err := fs.Parse(flags); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stdout, usage())
 			return nil
 		}
-		if f == "--version" {
-			fmt.Fprintln(stdout, Version)
-			return nil
-		}
-	}
-
-	// Bind flags to overrides.
-	var overrides config.FlagOverrides
-	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
-	fs.SetOutput(io.Discard) // suppress default flag output
-	config.BindFlags(fs, &overrides)
-	if err := fs.Parse(flags); err != nil {
 		return fmt.Errorf("failed to parse flags: %w", err)
+	}
+	if showVersion {
+		fmt.Fprintln(stdout, Version)
+		return nil
 	}
 
 	if len(pos) > 0 {
@@ -60,7 +53,6 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 
-	// Load configuration.
 	cfg, err := config.Load(overrides)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
@@ -75,9 +67,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	cmd := strings.ToLower(pos[0])
 	switch cmd {
 	case "inspect":
-		return runInspect(ctx, pos, cfg, stdin, stdout, stderr)
+		return runInspect(ctx, pos, cfg, stdout, stderr)
 	case "ask":
-		return runAsk(ctx, pos, cfg, stdin, stdout, stderr)
+		return runAsk(ctx, pos, cfg, stdout)
 	case "chat":
 		return runChat(ctx, pos, cfg, stdin, stdout, stderr)
 	default:
@@ -107,17 +99,13 @@ func splitFlagsAndArgs(args []string) ([]string, []string) {
 			break
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			// flag token
 			flags = append(flags, a)
-			// check for value-bearing flag without '='
 			name := strings.TrimLeft(a, "-")
 			if idx := strings.IndexByte(name, '='); idx >= 0 {
 				name = name[:idx]
 			}
 			hasEq := strings.Contains(a, "=")
-			// boolean flags that should not consume next arg
 			if !hasEq && valueFlags[name] && i+1 < len(args) {
-				// next token is value
 				flags = append(flags, args[i+1])
 				i++
 			}
@@ -148,13 +136,16 @@ Options:
   --no-llm             Disable LLM usage for deterministic-only inspection
   --json               Emit machine-readable JSON output
   -h, --help           Show this help message
-  --version             Show version`
+  --version            Show version`
 }
 
 // runInspect handles the inspect subcommand.
-func runInspect(ctx context.Context, pos []string, cfg config.Config, stdin io.Reader, stdout, stderr io.Writer) error {
+func runInspect(ctx context.Context, pos []string, cfg config.Config, stdout, stderr io.Writer) error {
 	if len(pos) < 2 {
 		return errors.New("inspect requires a path argument")
+	}
+	if len(pos) > 2 {
+		return fmt.Errorf("inspect accepts a single path argument, got %d", len(pos)-1)
 	}
 	path := pos[1]
 	st, err := store.Open(path)
@@ -168,17 +159,16 @@ func runInspect(ctx context.Context, pos []string, cfg config.Config, stdin io.R
 
 	if !cfg.NoLLM {
 		enriched, err := schema.EnrichWithLLM(ctx, rep, st.Samples(), llm.NewClient(cfg))
+		rep = enriched
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: LLM schema enrichment failed: %v\n", err)
-		} else {
-			rep = enriched
 		}
 	}
 
 	if cfg.JSONOutput {
 		out := struct {
-			Overview interface{} `json:"overview"`
-			Schema   interface{} `json:"schema"`
+			Overview store.OverviewReport `json:"overview"`
+			Schema   schema.SchemaReport  `json:"schema"`
 		}{Overview: ov, Schema: rep}
 		b, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
@@ -188,38 +178,16 @@ func runInspect(ctx context.Context, pos []string, cfg config.Config, stdin io.R
 		return nil
 	}
 
-	// Human-readable output
-	fmt.Fprintln(stdout, "Overview:")
-	fmt.Fprintf(stdout, "  Total files: %d\n", ov.TotalFiles)
-	fmt.Fprintf(stdout, "  Total lines: %d\n", ov.TotalLines)
-	if !ov.MinTimestamp.IsZero() {
-		fmt.Fprintf(stdout, "  Time range: %s to %s\n", ov.MinTimestamp.Format(time.RFC3339), ov.MaxTimestamp.Format(time.RFC3339))
-	}
-	fmt.Fprintf(stdout, "  Formats: %v\n", keys(ov.FormatCounts))
-	fmt.Fprintf(stdout, "  Levels: %v\n", severityKeys(ov.SeverityCounts))
-
-	fmt.Fprintln(stdout, "\nFiles:")
-	for _, f := range ov.Files {
-		fmt.Fprintf(stdout, "  %s (%s) %d lines, %s-%s\n", f.RelPath, f.Format, f.LineCount, f.MinTimestamp.Format(time.RFC3339), f.MaxTimestamp.Format(time.RFC3339))
-	}
-
-	fmt.Fprintln(stdout, "\nCanonical Fields:")
-	for _, fp := range rep.CanonicalFields {
-		fmt.Fprintf(stdout, "  %s (%s) %s\n", fp.Name, fp.InferredType, fp.InferredMeaning)
-	}
-
-	fmt.Fprintln(stdout, "\nDynamic Fields:")
-	for _, fp := range rep.DynamicFields {
-		fmt.Fprintf(stdout, "  %s (%s) presence: %.2f%%, meaning: %s, semantic: %s, confidence: %s, inferred_by: %s\n", fp.Name, fp.InferredType, fp.PresenceRatio*100, fp.InferredMeaning, fp.SemanticType, fp.Confidence, fp.InferredBy)
-		if len(fp.SampleValues) > 0 {
-			fmt.Fprintf(stdout, "    samples: %v\n", fp.SampleValues)
-		}
-	}
+	printOverview(stdout, ov)
+	fmt.Fprintln(stdout)
+	printFiles(stdout, ov.Files)
+	fmt.Fprintln(stdout)
+	printSchema(stdout, rep)
 	return nil
 }
 
 // runAsk handles the ask subcommand.
-func runAsk(ctx context.Context, pos []string, cfg config.Config, stdin io.Reader, stdout, stderr io.Writer) error {
+func runAsk(ctx context.Context, pos []string, cfg config.Config, stdout io.Writer) error {
 	if cfg.NoLLM {
 		return errors.New("--no-llm cannot be used with 'ask'")
 	}
@@ -266,8 +234,17 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 	if cfg.NoLLM {
 		return errors.New("--no-llm cannot be used with 'chat'")
 	}
+	if cfg.JSONOutput {
+		return errors.New("--json cannot be used with 'chat'")
+	}
 	if len(pos) < 2 {
 		return errors.New("chat requires a path argument")
+	}
+	if len(pos) > 2 {
+		return fmt.Errorf("chat accepts a single path argument, got %d", len(pos)-1)
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
 	}
 	path := pos[1]
 	st, err := store.Open(path)
@@ -276,14 +253,17 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 	}
 	defer st.Close()
 
+	ov := st.Overview()
+	rep := schema.ProfileStore(st)
+
 	client := llm.NewClient(cfg)
-	ag, err := agent.New(st, client, agent.AgentOptions{MaxTurns: cfg.MaxTurns})
+	ag, err := agent.New(st, client, agent.AgentOptions{
+		MaxTurns: cfg.MaxTurns,
+		Schema:   &rep,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to create agent: %w", err)
 	}
-
-	ov := st.Overview()
-	rep := schema.ProfileStore(st)
 
 	fmt.Fprintln(stdout, "Dendro chat session")
 	fmt.Fprintf(stdout, "  Files: %d, Lines: %d, Model: %s\n", ov.TotalFiles, ov.TotalLines, cfg.Model)
@@ -291,76 +271,47 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 
 	reader := bufio.NewReader(stdin)
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		fmt.Fprint(stdout, "dendro> ")
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				return nil
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && readErr != io.EOF {
+			return fmt.Errorf("failed to read input: %w", readErr)
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "/") {
+				switch strings.ToLower(trimmed) {
+				case "/help":
+					fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /reset, /help, /quit")
+				case "/overview":
+					printOverview(stdout, ov)
+				case "/files":
+					printFiles(stdout, ov.Files)
+				case "/schema":
+					printSchema(stdout, rep)
+				case "/model":
+					fmt.Fprintf(stdout, "BaseURL: %s, Model: %s\n", cfg.BaseURL, cfg.Model)
+				case "/reset":
+					ag.ResetHistory()
+					fmt.Fprintln(stdout, "History reset.")
+				case "/quit", "/exit":
+					return nil
+				default:
+					fmt.Fprintf(stderr, "unknown command: %s\n", trimmed)
+				}
+			} else {
+				res, askErr := ag.Ask(ctx, trimmed)
+				if askErr != nil {
+					fmt.Fprintf(stderr, "error: %v\n", askErr)
+				} else {
+					fmt.Fprintln(stdout, res.Answer)
+				}
 			}
-			return fmt.Errorf("failed to read input: %w", err)
 		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+		if readErr == io.EOF {
+			return nil
 		}
-		if strings.HasPrefix(line, "/") {
-			switch strings.ToLower(line) {
-			case "/help":
-				fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /reset, /help, /quit")
-			case "/overview":
-				fmt.Fprintf(stdout, "Overview:\n  Total files: %d\n  Total lines: %d\n", ov.TotalFiles, ov.TotalLines)
-			case "/files":
-				fmt.Fprintln(stdout, "Files:")
-				for _, f := range ov.Files {
-					fmt.Fprintf(stdout, "  %s (%s) %d lines, %s-%s\n", f.RelPath, f.Format, f.LineCount, f.MinTimestamp.Format(time.RFC3339), f.MaxTimestamp.Format(time.RFC3339))
-				}
-			case "/schema":
-				fmt.Fprintln(stdout, "Canonical Fields:")
-				for _, fp := range rep.CanonicalFields {
-					fmt.Fprintf(stdout, "  %s (%s) %s\n", fp.Name, fp.InferredType, fp.InferredMeaning)
-				}
-				fmt.Fprintln(stdout, "Dynamic Fields:")
-				for _, fp := range rep.DynamicFields {
-					fmt.Fprintf(stdout, "  %s (%s) presence: %.2f%%, meaning: %s, semantic: %s, confidence: %s, inferred_by: %s\n", fp.Name, fp.InferredType, fp.PresenceRatio*100, fp.InferredMeaning, fp.SemanticType, fp.Confidence, fp.InferredBy)
-				}
-			case "/model":
-				fmt.Fprintf(stdout, "BaseURL: %s, Model: %s\n", cfg.BaseURL, cfg.Model)
-			case "/reset":
-				ag.ResetHistory()
-				fmt.Fprintln(stdout, "History reset.")
-			case "/quit", "/exit":
-				return nil
-			default:
-				fmt.Fprintf(stderr, "unknown command: %s\n", line)
-			}
-			continue
-		}
-		// Non-slash: ask question
-		res, err := ag.Ask(ctx, line)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			continue
-		}
-		fmt.Fprintln(stdout, res.Answer)
 	}
-}
-
-// keys returns a slice of map keys.
-func keys(m map[string]int) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
-}
-
-// severityKeys returns sorted keys of a map[parser.Severity]int.
-func severityKeys(m map[parser.Severity]int) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, string(k))
-	}
-	sort.Strings(ks)
-	return ks
 }
