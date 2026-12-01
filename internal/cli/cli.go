@@ -84,12 +84,13 @@ func splitFlagsAndArgs(args []string) ([]string, []string) {
 	var flags []string
 	var pos []string
 	valueFlags := map[string]bool{
-		"config":    true,
-		"base-url":  true,
-		"model":     true,
-		"api-key":   true,
-		"timeout":   true,
-		"max-turns": true,
+		"config":         true,
+		"base-url":       true,
+		"model":          true,
+		"api-key":        true,
+		"timeout":        true,
+		"max-turns":      true,
+		"context-window": true,
 	}
 	i := 0
 	for i < len(args) {
@@ -133,6 +134,7 @@ Options:
   --api-key <key>      API key for LLM API
   --timeout <seconds>  HTTP timeout for LLM requests
   --max-turns <n>      Maximum tool-calling turns per query
+  --context-window <tokens>  Maximum context window in tokens (0 = auto-detect)
   --no-llm             Disable LLM usage for deterministic-only inspection
   --json               Emit machine-readable JSON output
   -h, --help           Show this help message

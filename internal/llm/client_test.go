@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -498,6 +499,79 @@ func TestDetectContextWindow(t *testing.T) {
 		tokens, src = cOnlineNoMeta.DetectContextWindow(context.Background())
 		if tokens != 8192 || src != "model_heuristic" {
 			t.Fatalf("expected (8192, model_heuristic) on no-metadata server, got (%d, %q)", tokens, src)
+		}
+	})
+}
+
+func TestDetectContextWindowEdgeCases(t *testing.T) {
+	t.Run("auth_header_on_probes_and_skip_below_min", func(t *testing.T) {
+		var sawPropsAuth, sawShowAuth bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/models":
+				// Below MinContextWindow (512) must be ignored.
+				fmt.Fprint(w, `{"data":[{"id":"granite4.2:8b","n_ctx":512}]}`)
+			case "/props":
+				sawPropsAuth = r.Header.Get("Authorization") == "Bearer probe-secret"
+				// Below MinContextWindow (512) must be skipped to /api/show.
+				fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":512}}`)
+			case "/api/show":
+				sawShowAuth = r.Header.Get("Authorization") == "Bearer probe-secret"
+				fmt.Fprint(w, `{"parameters":"num_ctx 512\n","model_info":{"granite.context_length":8192}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient(config.Config{
+			BaseURL: srv.URL + "/v1",
+			Model:   "granite4.2:8b",
+			APIKey:  "probe-secret",
+		})
+		tokens, src := c.DetectContextWindow(context.Background())
+		if tokens != 8192 || src != "provider_detected" {
+			t.Fatalf("expected (8192, provider_detected), got (%d, %q)", tokens, src)
+		}
+		if !sawPropsAuth || !sawShowAuth {
+			t.Fatalf("expected Authorization header on probes: props=%v show=%v", sawPropsAuth, sawShowAuth)
+		}
+	})
+
+	t.Run("multi_model_non_matching_ignored", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"data":[{"id":"m1","max_model_len":32768},{"id":"m2","n_ctx":16384}]}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		c := NewClient(config.Config{BaseURL: srv.URL + "/v1", Model: "missing-model"})
+		status, err := c.CheckHealth(context.Background())
+		if err != nil {
+			t.Fatalf("CheckHealth returned error: %v", err)
+		}
+		if status.ConfiguredModelPresent || status.ContextWindow != 0 || status.ContextSource != "" {
+			t.Fatalf("expected unrelated multi-model entries to be ignored, got status=%+v", status)
+		}
+		tokens, src := c.DetectContextWindow(context.Background())
+		if tokens != config.DefaultContextWindow || src != "default" {
+			t.Fatalf("expected (%d, default), got (%d, %q)", config.DefaultContextWindow, tokens, src)
+		}
+	})
+
+	t.Run("parse_any_int_float_bounds", func(t *testing.T) {
+		for _, v := range []any{math.NaN(), math.Inf(1), math.Inf(-1), -1.0, float64(math.MaxInt) * 2} {
+			if got, ok := parseAnyInt(v); ok || got != 0 {
+				t.Fatalf("parseAnyInt(%v) = (%d, %v), want (0, false)", v, got, ok)
+			}
+		}
+		if got, ok := parseAnyInt(float64(8192)); !ok || got != 8192 {
+			t.Fatalf("parseAnyInt(8192.0) = (%d, %v), want (8192, true)", got, ok)
 		}
 	})
 }

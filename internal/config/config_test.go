@@ -506,3 +506,85 @@ func TestConfigBudget(t *testing.T) {
 		t.Errorf("Config.Budget() expected 8192, got %d", b.ContextWindow)
 	}
 }
+
+func TestContextWindowBoundariesAndPhiHeuristic(t *testing.T) {
+	// MinContextWindow boundary: 1023 fails, 1024 succeeds across config_file, env, flag.
+	for _, tc := range []struct {
+		name string
+		cw   int
+		ok   bool
+	}{
+		{"below_min_1023", 1023, false},
+		{"at_min_1024", 1024, true},
+	} {
+		t.Run("json_"+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			dir := t.TempDir()
+			_ = os.WriteFile(filepath.Join(dir, ".dendro.json"), []byte(strings.ReplaceAll(`{"context_window":CW}`, "CW", func() string {
+				if tc.cw == 1023 {
+					return "1023"
+				}
+				return "1024"
+			}())), 0644)
+			cfg, err := LoadFromDir(dir, FlagOverrides{})
+			if tc.ok && (err != nil || cfg.ContextWindow != 1024 || cfg.ContextWindowSource != "config_file") {
+				t.Fatalf("expected 1024 ok, got cfg=%+v err=%v", cfg, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error for json context_window 1023")
+			}
+		})
+
+		t.Run("env_"+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			if tc.cw == 1023 {
+				t.Setenv("DENDRO_CONTEXT_WINDOW", "1023")
+			} else {
+				t.Setenv("DENDRO_CONTEXT_WINDOW", "1024")
+			}
+			cfg, err := LoadFromDir(t.TempDir(), FlagOverrides{})
+			if tc.ok && (err != nil || cfg.ContextWindow != 1024 || cfg.ContextWindowSource != "env") {
+				t.Fatalf("expected 1024 ok, got cfg=%+v err=%v", cfg, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error for env context_window 1023")
+			}
+		})
+
+		t.Run("flag_"+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			cfg, err := LoadFromDir(t.TempDir(), FlagOverrides{ContextWindow: tc.cw})
+			if tc.ok && (err != nil || cfg.ContextWindow != 1024 || cfg.ContextWindowSource != "flag") {
+				t.Fatalf("expected 1024 ok, got cfg=%+v err=%v", cfg, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error for flag context_window 1023")
+			}
+		})
+	}
+
+	// Budget tier boundary values: 12288, 12289, 32767, 32768
+	if b := BudgetForContextWindow(12288); b.SchemaBatchSize != 8 || b.QueryMaxLimit != 25 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 12288 tier: %+v", b)
+	}
+	if b := BudgetForContextWindow(12289); b.SchemaBatchSize != 16 || b.QueryMaxLimit != 50 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 12289 tier: %+v", b)
+	}
+	if b := BudgetForContextWindow(32767); b.SchemaBatchSize != 16 || b.QueryMaxLimit != 50 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 32767 tier: %+v", b)
+	}
+	if b := BudgetForContextWindow(32768); b.SchemaBatchSize != 30 || b.QueryMaxLimit != 100 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 32768 tier: %+v", b)
+	}
+
+	// Unhyphenated phi3 / phi4 and granite prefix heuristics
+	for _, m := range []string{"phi3", "phi4", "granite", "granite3.1"} {
+		tokens, src := DefaultContextWindowForModel(m)
+		if tokens != 8192 || src != "model_heuristic" {
+			t.Fatalf("DefaultContextWindowForModel(%q) = (%d, %q), want (8192, model_heuristic)", m, tokens, src)
+		}
+	}
+}

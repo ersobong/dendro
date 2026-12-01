@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -272,6 +273,9 @@ func (c *Client) probeLlamaCppProps(ctx context.Context, origin string) int {
 func parseAnyInt(v any) (int, bool) {
 	switch n := v.(type) {
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > float64(math.MaxInt) {
+			return 0, false
+		}
 		return int(n), true
 	case int:
 		return n, true

@@ -23,7 +23,7 @@ func DefaultContextWindowForModel(model string) (tokens int, source string) {
 	})
 	// Check for known tokens.
 	for _, tok := range tokensList {
-		if tok == "granite" || tok == "3b" || tok == "7b" || tok == "8b" || tok == "mini" || tok == "phi" || strings.HasPrefix(tok, "granite") {
+		if tok == "3b" || tok == "7b" || tok == "8b" || tok == "mini" || strings.HasPrefix(tok, "granite") || strings.HasPrefix(tok, "phi") {
 			return SmallContextWindow, "model_heuristic"
 		}
 	}
