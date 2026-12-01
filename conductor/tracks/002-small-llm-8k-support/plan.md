@@ -6,13 +6,13 @@ This plan breaks Track 002 (Small LLM & 8K Context Window Support targeting 3Bâ€
 ---
 
 ## Checkpoint 1: Manual Context Configuration, Provider Auto-Detection & Budget Policy (`internal/config`, `internal/llm`)
-- [ ] Extend `Config` and `FlagOverrides` in `internal/config/config.go` with `ContextWindow int` (`--context-window`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`, `.dendro.json` `"context_window"`).
-- [ ] Implement provider context-size auto-detection in `internal/llm/client.go` (`DetectContextWindow(ctx)` / `CheckHealth(ctx)`):
+- [x] Extend `Config` and `FlagOverrides` in `internal/config/config.go` with `ContextWindow int` (`--context-window`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`, `.dendro.json` `"context_window"`).
+- [x] Implement provider context-size auto-detection in `internal/llm/client.go` (`DetectContextWindow(ctx)` / `CheckHealth(ctx)`):
   - Parse `max_model_len`, `context_length`, `context_window`, `n_ctx`, and `meta.n_ctx_train` from `GET <base_url>/models` model objects.
   - Probe `<origin>/props` (`default_generation_settings.n_ctx`) and `<origin>/api/show` (`num_ctx` / `model_info["*.context_length"]`) when `/v1/models` omits context metadata.
   - Fall back to `DefaultContextWindowForModel(model string) int` (`8192` tokens for `granite`, `3b`, `7b`, `8b`, `mini`, `phi`; `65536` otherwise) when offline or when provider metadata is absent.
-- [ ] Implement `ContextBudget` struct and `BudgetForContextWindow(tokens int) ContextBudget` returning adaptive limits (`MaxInputBytes`, `SchemaBatchSize`, `SchemaSampleLines`, `QueryDefaultLimit`, `QueryMaxLimit`, `MaxLinePreviewChars`).
-- [ ] Add unit tests in `internal/config/config_test.go` and `internal/llm/client_test.go` covering CLI/env/config-file manual overrides, provider auto-detection across `/v1/models`, `/props`, and `/api/show`, `granite4.2:8b` / `granite4.2:3b` heuristic fallback, and `ContextBudget` tier calculations.
+- [x] Implement `ContextBudget` struct and `BudgetForContextWindow(tokens int) ContextBudget` returning adaptive limits (`MaxInputBytes`, `SchemaBatchSize`, `SchemaSampleLines`, `QueryDefaultLimit`, `QueryMaxLimit`, `MaxLinePreviewChars`).
+- [x] Add unit tests in `internal/config/config_test.go` and `internal/llm/client_test.go` covering CLI/env/config-file manual overrides, provider auto-detection across `/v1/models`, `/props`, and `/api/show`, `granite4.2:8b` / `granite4.2:3b` heuristic fallback, and `ContextBudget` tier calculations.
 - **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./internal/config/... ./internal/llm/... && go test -v -count=1 ./internal/config/... ./internal/llm/...`
 
 ---

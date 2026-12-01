@@ -8,12 +8,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"dendro/internal/config"
 )
 
-const maxResponseBytes = 10 << 20
+const (
+	maxResponseBytes      = 10 << 20
+	maxProbeResponseBytes = 2 << 20
+)
 
 // Message represents a chat message.
 type Message struct {
@@ -88,6 +95,8 @@ type HealthStatus struct {
 	ConfiguredModel        string   `json:"configured_model"`
 	Models                 []string `json:"models"`
 	ConfiguredModelPresent bool     `json:"configured_model_present"`
+	ContextWindow          int      `json:"context_window,omitempty"`
+	ContextSource          string   `json:"context_source,omitempty"`
 	Error                  string   `json:"error,omitempty"`
 }
 
@@ -121,11 +130,32 @@ func NewClient(cfg config.Config) *Client {
 	}
 }
 
+// modelEntry represents a model entry from provider.
+type modelEntry struct {
+	ID            string `json:"id"`
+	MaxModelLen   int    `json:"max_model_len"`
+	ContextLength int    `json:"context_length"`
+	ContextWindow int    `json:"context_window"`
+	NCtx          int    `json:"n_ctx"`
+	Meta          struct {
+		NCtxTrain int `json:"n_ctx_train"`
+	} `json:"meta"`
+}
+
+func modelContextWindow(d modelEntry) int {
+	for _, v := range []int{d.MaxModelLen, d.ContextLength, d.ContextWindow, d.NCtx, d.Meta.NCtxTrain} {
+		if v >= config.MinContextWindow {
+			return v
+		}
+	}
+	return 0
+}
+
 // CheckHealth performs a health check against the LLM provider.
 func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
 	status := HealthStatus{BaseURL: c.cfg.BaseURL, ConfiguredModel: c.cfg.Model, Models: []string{}}
-	url := fmt.Sprintf("%s/models", c.cfg.BaseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	modelsURL := fmt.Sprintf("%s/models", c.cfg.BaseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		status.Online = false
 		status.Error = err.Error()
@@ -165,9 +195,7 @@ func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
 	}
 
 	var m struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data []modelEntry `json:"data"`
 	}
 	if err := json.Unmarshal(body, &m); err != nil {
 		status.Online = false
@@ -178,10 +206,174 @@ func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
 		status.Models = append(status.Models, d.ID)
 		if d.ID == c.cfg.Model {
 			status.ConfiguredModelPresent = true
+			if cw := modelContextWindow(d); cw >= config.MinContextWindow {
+				status.ContextWindow = cw
+				status.ContextSource = "provider_detected"
+			}
+		}
+	}
+	if status.ContextWindow == 0 && len(m.Data) == 1 {
+		if cw := modelContextWindow(m.Data[0]); cw >= config.MinContextWindow {
+			status.ContextWindow = cw
+			status.ContextSource = "provider_detected"
 		}
 	}
 	status.Online = true
 	return status, nil
+}
+
+func (c *Client) originURL() string {
+	u, err := url.Parse(c.cfg.BaseURL)
+	if err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Host
+	}
+	return strings.TrimSuffix(strings.TrimRight(c.cfg.BaseURL, "/"), "/v1")
+}
+
+func (c *Client) probeLlamaCppProps(ctx context.Context, origin string) int {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/props", nil)
+	if err != nil {
+		return 0
+	}
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes))
+	if err != nil {
+		return 0
+	}
+	var props struct {
+		DefaultGenerationSettings struct {
+			NCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+		NCtx int `json:"n_ctx"`
+	}
+	if err := json.Unmarshal(body, &props); err != nil {
+		return 0
+	}
+	if props.DefaultGenerationSettings.NCtx >= config.MinContextWindow {
+		return props.DefaultGenerationSettings.NCtx
+	}
+	if props.NCtx >= config.MinContextWindow {
+		return props.NCtx
+	}
+	return 0
+}
+
+func parseAnyInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+	}
+	return 0, false
+}
+
+func (c *Client) probeOllamaShow(ctx context.Context, origin string) int {
+	payload, err := json.Marshal(struct {
+		Model string `json:"model"`
+	}{Model: c.cfg.Model})
+	if err != nil {
+		return 0
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/api/show", bytes.NewReader(payload))
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes))
+	if err != nil {
+		return 0
+	}
+	var show struct {
+		Parameters string         `json:"parameters"`
+		ModelInfo  map[string]any `json:"model_info"`
+	}
+	if err := json.Unmarshal(body, &show); err != nil {
+		return 0
+	}
+
+	for _, line := range strings.Split(show.Parameters, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "num_ctx" {
+			if n, err := strconv.Atoi(fields[1]); err == nil && n >= config.MinContextWindow {
+				return n
+			}
+		}
+	}
+
+	if len(show.ModelInfo) > 0 {
+		keys := make([]string, 0, len(show.ModelInfo))
+		for k := range show.ModelInfo {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if k == "context_length" || strings.HasSuffix(k, ".context_length") {
+				if n, ok := parseAnyInt(show.ModelInfo[k]); ok && n >= config.MinContextWindow {
+					return n
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// DetectContextWindow determines the effective context window size in tokens.
+// Manual configuration takes precedence over provider auto-detection and model heuristics.
+func (c *Client) DetectContextWindow(ctx context.Context) (tokens int, source string) {
+	if c.cfg.ContextWindow > 0 {
+		src := c.cfg.ContextWindowSource
+		if src == "" {
+			src = "manual"
+		}
+		return c.cfg.ContextWindow, src
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	if status, err := c.CheckHealth(probeCtx); err == nil && status.ContextWindow >= config.MinContextWindow {
+		return status.ContextWindow, "provider_detected"
+	}
+
+	origin := c.originURL()
+	if n := c.probeLlamaCppProps(probeCtx, origin); n >= config.MinContextWindow {
+		return n, "provider_detected"
+	}
+	if n := c.probeOllamaShow(probeCtx, origin); n >= config.MinContextWindow {
+		return n, "provider_detected"
+	}
+
+	return config.DefaultContextWindowForModel(c.cfg.Model)
 }
 
 // ChatCompletion performs a chat completion request.
@@ -202,8 +394,8 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatRespo
 	if err != nil {
 		return respChat, err
 	}
-	url := fmt.Sprintf("%s/chat/completions", c.cfg.BaseURL)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	chatURL := fmt.Sprintf("%s/chat/completions", c.cfg.BaseURL)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return respChat, err
 	}

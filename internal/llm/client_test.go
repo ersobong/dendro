@@ -277,3 +277,227 @@ func TestClientEdgeCases(t *testing.T) {
 		}
 	})
 }
+func TestDetectContextWindow(t *testing.T) {
+	t.Run("manual_override_precedence", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatalf("unexpected server request %s %s when manual context window is set", r.Method, r.URL.Path)
+		}))
+		defer srv.Close()
+
+		c := NewClient(config.Config{
+			BaseURL:             srv.URL + "/v1",
+			Model:               "granite4.2:8b",
+			ContextWindow:       16384,
+			ContextWindowSource: "flag",
+		})
+		tokens, src := c.DetectContextWindow(context.Background())
+		if tokens != 16384 || src != "flag" {
+			t.Fatalf("expected (16384, flag), got (%d, %q)", tokens, src)
+		}
+
+		c2 := NewClient(config.Config{
+			BaseURL:       srv.URL + "/v1",
+			Model:         "granite4.2:8b",
+			ContextWindow: 12288,
+		})
+		tokens2, src2 := c2.DetectContextWindow(context.Background())
+		if tokens2 != 12288 || src2 != "manual" {
+			t.Fatalf("expected (12288, manual), got (%d, %q)", tokens2, src2)
+		}
+	})
+
+	t.Run("models_endpoint_metadata", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			model   string
+			payload string
+			want    int
+		}{
+			{
+				name:    "max_model_len",
+				model:   "vllm-model",
+				payload: `{"data":[{"id":"vllm-model","max_model_len":32768}]}`,
+				want:    32768,
+			},
+			{
+				name:    "context_length",
+				model:   "ctx-model",
+				payload: `{"data":[{"id":"other","context_length":4096},{"id":"ctx-model","context_length":16384}]}`,
+				want:    16384,
+			},
+			{
+				name:    "n_ctx",
+				model:   "granite4.2:8b",
+				payload: `{"data":[{"id":"granite4.2:8b","n_ctx":8192}]}`,
+				want:    8192,
+			},
+			{
+				name:    "meta_n_ctx_train",
+				model:   "llama-model",
+				payload: `{"data":[{"id":"llama-model","meta":{"n_ctx_train":131072}}]}`,
+				want:    131072,
+			},
+			{
+				name:    "single_model_fuzzy_id",
+				model:   "granite4.2:8b",
+				payload: `{"data":[{"id":"granite4.2:8b-q4_K_M","n_ctx":8192}]}`,
+				want:    8192,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/v1/models" {
+						t.Fatalf("unexpected path %s", r.URL.Path)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, tc.payload)
+				}))
+				defer srv.Close()
+
+				c := NewClient(config.Config{BaseURL: srv.URL + "/v1", Model: tc.model})
+				status, err := c.CheckHealth(context.Background())
+				if err != nil {
+					t.Fatalf("CheckHealth returned error: %v", err)
+				}
+				if status.ContextWindow != tc.want || status.ContextSource != "provider_detected" {
+					t.Fatalf("CheckHealth expected (%d, provider_detected), got (%d, %q)", tc.want, status.ContextWindow, status.ContextSource)
+				}
+
+				tokens, src := c.DetectContextWindow(context.Background())
+				if tokens != tc.want || src != "provider_detected" {
+					t.Fatalf("DetectContextWindow expected (%d, provider_detected), got (%d, %q)", tc.want, tokens, src)
+				}
+			})
+		}
+	})
+
+	t.Run("fallback_to_props", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			props string
+			want  int
+		}{
+			{
+				name:  "default_generation_settings_n_ctx",
+				props: `{"default_generation_settings":{"n_ctx":8192}}`,
+				want:  8192,
+			},
+			{
+				name:  "top_level_n_ctx",
+				props: `{"n_ctx":16384}`,
+				want:  16384,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/v1/models":
+						fmt.Fprint(w, `{"data":[{"id":"granite4.2:8b"}]}`)
+					case "/props":
+						fmt.Fprint(w, tc.props)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c := NewClient(config.Config{BaseURL: srv.URL + "/v1", Model: "granite4.2:8b"})
+				tokens, src := c.DetectContextWindow(context.Background())
+				if tokens != tc.want || src != "provider_detected" {
+					t.Fatalf("expected (%d, provider_detected), got (%d, %q)", tc.want, tokens, src)
+				}
+			})
+		}
+	})
+
+	t.Run("fallback_to_ollama_show", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			want int
+		}{
+			{
+				name: "parameters_num_ctx_precedence",
+				body: `{"parameters":"temperature 0.2\nnum_ctx 8192\n","model_info":{"granite.context_length":131072}}`,
+				want: 8192,
+			},
+			{
+				name: "model_info_context_length",
+				body: `{"parameters":"temperature 0.2","model_info":{"granite.context_length":32768}}`,
+				want: 32768,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/models":
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, `{"data":[{"id":"granite4.2:8b"}]}`)
+					case "/props":
+						http.NotFound(w, r)
+					case "/api/show":
+						if r.Method != http.MethodPost {
+							t.Fatalf("expected POST /api/show, got %s", r.Method)
+						}
+						var req struct {
+							Model string `json:"model"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							t.Fatalf("decode /api/show request: %v", err)
+						}
+						if req.Model != "granite4.2:8b" {
+							t.Fatalf("expected model granite4.2:8b, got %q", req.Model)
+						}
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, tc.body)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c := NewClient(config.Config{BaseURL: srv.URL + "/v1", Model: "granite4.2:8b"})
+				tokens, src := c.DetectContextWindow(context.Background())
+				if tokens != tc.want || src != "provider_detected" {
+					t.Fatalf("expected (%d, provider_detected), got (%d, %q)", tc.want, tokens, src)
+				}
+			})
+		}
+	})
+
+	t.Run("offline_or_no_metadata_fallback", func(t *testing.T) {
+		closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		closedSrv.Close()
+
+		cSmall := NewClient(config.Config{BaseURL: closedSrv.URL + "/v1", Model: "granite4.2:8b"})
+		tokens, src := cSmall.DetectContextWindow(context.Background())
+		if tokens != 8192 || src != "model_heuristic" {
+			t.Fatalf("expected (8192, model_heuristic), got (%d, %q)", tokens, src)
+		}
+
+		cLarge := NewClient(config.Config{BaseURL: closedSrv.URL + "/v1", Model: config.DefaultModel})
+		tokens, src = cLarge.DetectContextWindow(context.Background())
+		if tokens != 65536 || src != "default" {
+			t.Fatalf("expected (65536, default), got (%d, %q)", tokens, src)
+		}
+
+		noMetaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"data":[{"id":"granite4.2:8b"}]}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer noMetaSrv.Close()
+
+		cOnlineNoMeta := NewClient(config.Config{BaseURL: noMetaSrv.URL + "/v1", Model: "granite4.2:8b"})
+		tokens, src = cOnlineNoMeta.DetectContextWindow(context.Background())
+		if tokens != 8192 || src != "model_heuristic" {
+			t.Fatalf("expected (8192, model_heuristic) on no-metadata server, got (%d, %q)", tokens, src)
+		}
+	})
+}
