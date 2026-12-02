@@ -160,10 +160,15 @@ func runInspect(ctx context.Context, pos []string, cfg config.Config, stdout, st
 	rep := schema.ProfileStore(st)
 
 	if !cfg.NoLLM {
-		enriched, err := schema.EnrichWithLLM(ctx, rep, st.Samples(), llm.NewClient(cfg))
+		client := llm.NewClient(cfg)
+		ctxTokens, _ := client.DetectContextWindow(ctx)
+		budget := config.BudgetForContextWindow(ctxTokens)
+		enriched, err := schema.EnrichWithLLMBudget(ctx, rep, st.Samples(), client, budget)
 		rep = enriched
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: LLM schema enrichment failed: %v\n", err)
+		} else if rep.LLMError != "" {
+			fmt.Fprintf(stderr, "warning: LLM schema enrichment partial: %s\n", rep.LLMError)
 		}
 	}
 

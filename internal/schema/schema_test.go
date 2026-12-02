@@ -2,13 +2,16 @@ package schema
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"dendro/internal/config"
 	"dendro/internal/llm"
@@ -296,4 +299,214 @@ func TestEnrichWithLLM_WrapperNoisyProseAndEmptyMatches(t *testing.T) {
 
 func makeParsedRecord(format string, fields map[string]any) parser.ParsedRecord {
 	return parser.ParsedRecord{Format: format, Fields: fields}
+}
+
+func makeTestBatchReport(count int) SchemaReport {
+	fields := make([]FieldProfile, count)
+	for i := 0; i < count; i++ {
+		fields[i] = FieldProfile{
+			Name:            fmt.Sprintf("field_%02d", i+1),
+			Category:        "dynamic",
+			InferredType:    "string",
+			PresenceRatio:   0.75,
+			SampleValues:    []string{strings.Repeat("v", 90), "val2", "val3", "val4", "val5"},
+			InferredMeaning: fmt.Sprintf("baseline_%02d", i+1),
+			SemanticType:    "text",
+			Confidence:      "low",
+			Evidence:        "deterministic baseline",
+			InferredBy:      "deterministic",
+		}
+	}
+	return SchemaReport{DynamicFields: fields}
+}
+
+func makeTestLongSamples(count int) []store.LogRecord {
+	samples := make([]store.LogRecord, count)
+	for i := 0; i < count; i++ {
+		samples[i] = store.LogRecord{
+			RelPath: "app.log",
+			LineNum: uint32(i + 1),
+			RawLine: fmt.Sprintf("sample_%02d_%s", i+1, strings.Repeat("x", 290)),
+		}
+	}
+	return samples
+}
+
+func TestEnrichWithLLMBudget_8KBatching(t *testing.T) {
+	budget := config.BudgetForContextWindow(8192)
+	report := makeTestBatchReport(20)
+	samples := makeTestLongSamples(10)
+
+	var reqCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if len(rawBody) >= budget.MaxInputBytes {
+			t.Errorf("req %d body %d >= MaxInputBytes %d", reqCount, len(rawBody), budget.MaxInputBytes)
+		}
+		var req llm.ChatRequest
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			t.Fatalf("unmarshal req: %v", err)
+		}
+		if req.MaxTokens <= 0 || req.MaxTokens > 1024 {
+			t.Errorf("compact MaxTokens=%d, want (0,1024]", req.MaxTokens)
+		}
+		up := req.Messages[1].Content
+		fIdx := strings.Index(up, "Fields:\n")
+		sIdx := strings.Index(up, "\n\nSamples:\n")
+		if fIdx < 0 || sIdx <= fIdx {
+			t.Fatalf("unexpected prompt: %s", up)
+		}
+		sampleLines := strings.Split(strings.TrimSpace(up[sIdx+len("\n\nSamples:\n"):]), "\n")
+		if len(sampleLines) > budget.SchemaSampleLines {
+			t.Errorf("sample lines=%d, want <= %d", len(sampleLines), budget.SchemaSampleLines)
+		}
+		for _, sl := range sampleLines {
+			if idx := strings.Index(sl, "] "); idx >= 0 {
+				if rc := utf8.RuneCountInString(sl[idx+2:]); rc > budget.SchemaSampleChars {
+					t.Errorf("sample line runes=%d, want <= %d", rc, budget.SchemaSampleChars)
+				}
+			}
+		}
+		var sentFields []struct {
+			Name         string   `json:"name"`
+			SampleValues []string `json:"sample_values"`
+		}
+		if err := json.Unmarshal([]byte(up[fIdx+len("Fields:\n"):sIdx]), &sentFields); err != nil {
+			t.Fatalf("unmarshal fields: %v", err)
+		}
+		for _, sf := range sentFields {
+			if len(sf.SampleValues) > 3 {
+				t.Errorf("%s sample_values len=%d, want <= 3", sf.Name, len(sf.SampleValues))
+			}
+			for _, sv := range sf.SampleValues {
+				if rc := utf8.RuneCountInString(sv); rc > 60 {
+					t.Errorf("%s sample_value runes=%d, want <= 60", sf.Name, rc)
+				}
+			}
+		}
+		guesses := make(map[string]llmFieldGuess, len(sentFields))
+		for _, sf := range sentFields {
+			guesses[sf.Name] = llmFieldGuess{InferredMeaning: "LLM " + sf.Name, SemanticType: "id", Confidence: "high", Evidence: "batch"}
+		}
+		b, _ := json.Marshal(guesses)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, string(b))
+	}))
+	defer srv.Close()
+
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:8b"})
+	out, err := EnrichWithLLMBudget(context.Background(), report, samples, client, budget)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if reqCount != 3 {
+		t.Fatalf("reqCount=%d, want 3", reqCount)
+	}
+	if !out.LLMEnriched || out.LLMError != "" {
+		t.Fatalf("unexpected status: enriched=%v err=%q", out.LLMEnriched, out.LLMError)
+	}
+	for _, f := range out.DynamicFields {
+		if f.InferredBy != "llm" || f.InferredMeaning != "LLM "+f.Name {
+			t.Errorf("field %s not enriched: %+v", f.Name, f)
+		}
+		if len(f.SampleValues) != 5 || utf8.RuneCountInString(f.SampleValues[0]) != 90 {
+			t.Errorf("SampleValues mutated for %s", f.Name)
+		}
+	}
+}
+
+func TestEnrichWithLLMBudget_PartialBatchFallback(t *testing.T) {
+	budget := config.BudgetForContextWindow(8192)
+	report := makeTestBatchReport(20)
+	samples := makeTestLongSamples(5)
+
+	var reqCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		if reqCount == 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":"simulated batch 2 failure"}`)
+			return
+		}
+		rawBody, _ := io.ReadAll(r.Body)
+		var req llm.ChatRequest
+		_ = json.Unmarshal(rawBody, &req)
+		up := req.Messages[1].Content
+		fIdx := strings.Index(up, "Fields:\n")
+		sIdx := strings.Index(up, "\n\nSamples:\n")
+		var sentFields []struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal([]byte(up[fIdx+len("Fields:\n"):sIdx]), &sentFields)
+
+		guesses := make(map[string]llmFieldGuess, len(sentFields))
+		for _, sf := range sentFields {
+			guesses[sf.Name] = llmFieldGuess{InferredMeaning: "LLM " + sf.Name, SemanticType: "id", Confidence: "medium", Evidence: "partial"}
+		}
+		b, _ := json.Marshal(guesses)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, string(b))
+	}))
+	defer srv.Close()
+
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b"})
+	out, err := EnrichWithLLMBudget(context.Background(), report, samples, client, budget)
+	if err != nil {
+		t.Fatalf("expected nil error on partial batch success, got: %v", err)
+	}
+	if reqCount != 3 {
+		t.Fatalf("reqCount=%d, want 3", reqCount)
+	}
+	if !out.LLMEnriched {
+		t.Fatalf("expected LLMEnriched=true")
+	}
+	if !strings.Contains(out.LLMError, "1/3 batches failed") {
+		t.Fatalf("expected LLMError to contain '1/3 batches failed', got %q", out.LLMError)
+	}
+	for i, f := range out.DynamicFields {
+		if i >= 8 && i < 16 {
+			if f.InferredBy != "deterministic" || f.InferredMeaning != fmt.Sprintf("baseline_%02d", i+1) {
+				t.Errorf("batch 2 field %s lost deterministic baseline: %+v", f.Name, f)
+			}
+		} else {
+			if f.InferredBy != "llm" || f.InferredMeaning != "LLM "+f.Name {
+				t.Errorf("field %s expected llm enrichment: %+v", f.Name, f)
+			}
+		}
+	}
+}
+
+func TestEnrichWithLLMBudget_AllBatchesFail(t *testing.T) {
+	budget := config.BudgetForContextWindow(8192)
+	report := makeTestBatchReport(20)
+	samples := makeTestLongSamples(5)
+
+	var reqCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"error":"server down"}`)
+	}))
+	defer srv.Close()
+
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:8b"})
+	out, err := EnrichWithLLMBudget(context.Background(), report, samples, client, budget)
+	if err == nil {
+		t.Fatalf("expected error when all batches fail")
+	}
+	if reqCount != 3 {
+		t.Fatalf("reqCount=%d, want 3", reqCount)
+	}
+	if out.LLMEnriched || out.LLMError == "" {
+		t.Fatalf("expected LLMEnriched=false and non-empty LLMError, got enriched=%v err=%q", out.LLMEnriched, out.LLMError)
+	}
+	for i, f := range out.DynamicFields {
+		if f.InferredBy != "deterministic" || f.InferredMeaning != fmt.Sprintf("baseline_%02d", i+1) {
+			t.Errorf("field %s lost deterministic baseline: %+v", f.Name, f)
+		}
+	}
 }

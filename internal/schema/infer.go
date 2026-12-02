@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"dendro/internal/config"
 	"dendro/internal/llm"
 	"dendro/internal/store"
 )
@@ -20,6 +21,11 @@ type llmFieldGuess struct {
 
 // EnrichWithLLM enriches dynamic field profiles using an OpenAI-compatible LLM.
 func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.LogRecord, client *llm.Client) (SchemaReport, error) {
+	return EnrichWithLLMBudget(ctx, report, samples, client, config.BudgetForContextWindow(config.DefaultContextWindow))
+}
+
+// EnrichWithLLMBudget enriches dynamic field profiles using an OpenAI-compatible LLM within the provided context budget.
+func EnrichWithLLMBudget(ctx context.Context, report SchemaReport, samples []store.LogRecord, client *llm.Client, budget config.ContextBudget) (SchemaReport, error) {
 	if len(report.DynamicFields) == 0 {
 		return report, nil
 	}
@@ -28,6 +34,34 @@ func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.Log
 		report.LLMEnriched = false
 		report.LLMError = err.Error()
 		return report, err
+	}
+
+	defaults := config.BudgetForContextWindow(config.DefaultContextWindow)
+	if budget.SchemaBatchSize <= 0 {
+		budget.SchemaBatchSize = defaults.SchemaBatchSize
+	}
+	if budget.SchemaSampleLines <= 0 {
+		budget.SchemaSampleLines = defaults.SchemaSampleLines
+	}
+	if budget.SchemaSampleChars <= 0 {
+		budget.SchemaSampleChars = defaults.SchemaSampleChars
+	}
+	if budget.ReserveOutputTokens <= 0 {
+		budget.ReserveOutputTokens = defaults.ReserveOutputTokens
+	}
+
+	compact := budget.ContextWindow > 0 && budget.ContextWindow <= 12288
+
+	var sampleLines []string
+	limit := len(samples)
+	if limit > budget.SchemaSampleLines {
+		limit = budget.SchemaSampleLines
+	}
+	for i := 0; i < limit; i++ {
+		line := truncateSample(strings.TrimSpace(samples[i].RawLine), budget.SchemaSampleChars)
+		if line != "" {
+			sampleLines = append(sampleLines, fmt.Sprintf("[%s:%d] %s", samples[i].RelPath, samples[i].LineNum, line))
+		}
 	}
 
 	dynamicCopy := make([]FieldProfile, len(report.DynamicFields))
@@ -40,102 +74,159 @@ func EnrichWithLLM(ctx context.Context, report SchemaReport, samples []store.Log
 		PresenceRatio float64  `json:"presence_ratio"`
 		SampleValues  []string `json:"sample_values,omitempty"`
 	}
-	fieldsPayload := make([]compactField, 0, len(report.DynamicFields))
-	for _, f := range report.DynamicFields {
-		fieldsPayload = append(fieldsPayload, compactField{
-			Name:          f.Name,
-			InferredType:  f.InferredType,
-			PresenceRatio: f.PresenceRatio,
-			SampleValues:  f.SampleValues,
-		})
-	}
-	fieldsJSON, _ := json.Marshal(fieldsPayload)
 
-	var sampleLines []string
-	limit := len(samples)
-	if limit > 8 {
-		limit = 8
-	}
-	for i := 0; i < limit; i++ {
-		line := truncateSample(strings.TrimSpace(samples[i].RawLine), 240)
-		if line != "" {
-			sampleLines = append(sampleLines, fmt.Sprintf("[%s:%d] %s", samples[i].RelPath, samples[i].LineNum, line))
+	totalBatches := (len(report.DynamicFields) + budget.SchemaBatchSize - 1) / budget.SchemaBatchSize
+	var batchErrors []string
+	totalEnriched := 0
+
+	for b := 0; b < totalBatches; b++ {
+		if err := ctx.Err(); err != nil {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: %v", b+1, err))
+			break
 		}
-	}
+		start := b * budget.SchemaBatchSize
+		end := start + budget.SchemaBatchSize
+		if end > len(report.DynamicFields) {
+			end = len(report.DynamicFields)
+		}
+		batchFields := report.DynamicFields[start:end]
 
-	prompt := fmt.Sprintf(
-		"Analyze these dynamic log fields and sample log lines. Return ONLY valid JSON mapping each field name to "+
-			"{\"inferred_meaning\": string, \"semantic_type\": string, \"confidence\": \"high\"|\"medium\"|\"low\", \"evidence\": string}.\n\n"+"\nDynamic fields:\n%s\n\nSample log lines:\n%s",
-		string(fieldsJSON),
-		strings.Join(sampleLines, "\n"),
-	)
+		fieldsPayload := make([]compactField, 0, len(batchFields))
+		for _, f := range batchFields {
+			sv := append([]string(nil), f.SampleValues...)
+			if compact {
+				if len(sv) > 3 {
+					sv = sv[:3]
+				}
+				for i := range sv {
+					sv[i] = truncateSample(sv[i], 60)
+				}
+			}
+			fieldsPayload = append(fieldsPayload, compactField{
+				Name:          f.Name,
+				InferredType:  f.InferredType,
+				PresenceRatio: f.PresenceRatio,
+				SampleValues:  sv,
+			})
+		}
 
-	temp := 0.1
-	resp, err := client.ChatCompletion(ctx, llm.ChatRequest{
-		Messages: []llm.Message{
-			{Role: "system", Content: "You are a log schema analyst. Respond with strict JSON only."},
-			{Role: "user", Content: prompt},
-		},
-		Temperature: &temp,
-	})
-	if err != nil {
-		report.LLMEnriched = false
-		report.LLMError = err.Error()
-		return report, err
-	}
-
-	rawJSON, ok := extractJSONObject(resp.Choices[0].Message.Content)
-	if !ok {
-		err = errors.New("no valid JSON object found in LLM response")
-		report.LLMEnriched = false
-		report.LLMError = err.Error()
-		return report, err
-	}
-
-	guesses, err := parseLLMGuesses(rawJSON)
-	if err != nil {
-		report.LLMEnriched = false
-		report.LLMError = err.Error()
-		return report, err
-	}
-
-	enrichedCount := 0
-	for i := range report.DynamicFields {
-		g, exists := guesses[report.DynamicFields[i].Name]
-		if !exists {
+		var fieldsJSON []byte
+		var marshalErr error
+		if compact {
+			fieldsJSON, marshalErr = json.Marshal(fieldsPayload)
+		} else {
+			fieldsJSON, marshalErr = json.MarshalIndent(fieldsPayload, "", "  ")
+		}
+		if marshalErr != nil {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: failed to marshal fields: %v", b+1, marshalErr))
 			continue
 		}
-		hasUpdate := false
-		if m := strings.TrimSpace(g.InferredMeaning); m != "" {
-			report.DynamicFields[i].InferredMeaning = m
-			hasUpdate = true
+
+		systemPrompt := "You are a log schema analyst. Respond with strict JSON only."
+		prompt := fmt.Sprintf(
+			"Analyze these dynamic log fields and sample log lines. Return ONLY valid JSON mapping each field name to "+
+				"{\"inferred_meaning\": string, \"semantic_type\": string, \"confidence\": \"high\"|\"medium\"|\"low\", \"evidence\": string}.\n\nDynamic fields:\n%s\n\nSample log lines:\n%s",
+			string(fieldsJSON),
+			strings.Join(sampleLines, "\n"),
+		)
+		if compact {
+			systemPrompt = "Log schema analyst. Reply with strict JSON only."
+			prompt = fmt.Sprintf(
+				"Infer {\"inferred_meaning\",\"semantic_type\",\"confidence\":\"high\"|\"medium\"|\"low\",\"evidence\"} for each field. Return ONLY JSON keyed by field name.\n\nFields:\n%s\n\nSamples:\n%s",
+				string(fieldsJSON),
+				strings.Join(sampleLines, "\n"),
+			)
 		}
-		if st := strings.TrimSpace(g.SemanticType); st != "" {
-			report.DynamicFields[i].SemanticType = st
-			hasUpdate = true
+
+		temp := 0.1
+		req := llm.ChatRequest{
+			Messages: []llm.Message{
+				{Role: "system", Content: systemPrompt},
+				{Role: "user", Content: prompt},
+			},
+			Temperature: &temp,
 		}
-		if conf := normalizeConfidence(g.Confidence); conf != "" {
-			report.DynamicFields[i].Confidence = conf
-			hasUpdate = true
+		if budget.ReserveOutputTokens > 0 {
+			maxTokens := budget.ReserveOutputTokens
+			if compact && maxTokens > 1024 {
+				maxTokens = 1024
+			}
+			req.MaxTokens = maxTokens
 		}
-		if ev := strings.TrimSpace(g.Evidence); ev != "" {
-			report.DynamicFields[i].Evidence = ev
-			hasUpdate = true
+
+		resp, err := client.ChatCompletion(ctx, req)
+		if err != nil {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: %v", b+1, err))
+			continue
 		}
-		if hasUpdate {
-			report.DynamicFields[i].InferredBy = "llm"
-			enrichedCount++
+		if len(resp.Choices) == 0 {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: empty response choices", b+1))
+			continue
 		}
+
+		rawJSON, ok := extractJSONObject(resp.Choices[0].Message.Content)
+		if !ok {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: no valid JSON object found in LLM response", b+1))
+			continue
+		}
+
+		guesses, err := parseLLMGuesses(rawJSON)
+		if err != nil {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: %v", b+1, err))
+			continue
+		}
+
+		batchEnriched := 0
+		for i := range batchFields {
+			g, exists := guesses[batchFields[i].Name]
+			if !exists {
+				continue
+			}
+			hasUpdate := false
+			if m := strings.TrimSpace(g.InferredMeaning); m != "" {
+				batchFields[i].InferredMeaning = m
+				hasUpdate = true
+			}
+			if st := strings.TrimSpace(g.SemanticType); st != "" {
+				batchFields[i].SemanticType = st
+				hasUpdate = true
+			}
+			if conf := normalizeConfidence(g.Confidence); conf != "" {
+				batchFields[i].Confidence = conf
+				hasUpdate = true
+			}
+			if ev := strings.TrimSpace(g.Evidence); ev != "" {
+				batchFields[i].Evidence = ev
+				hasUpdate = true
+			}
+			if hasUpdate {
+				batchFields[i].InferredBy = "llm"
+				batchEnriched++
+			}
+		}
+		if batchEnriched == 0 {
+			batchErrors = append(batchErrors, fmt.Sprintf("batch %d: llm response did not enrich any dynamic fields", b+1))
+		}
+		totalEnriched += batchEnriched
 	}
-	if enrichedCount == 0 {
-		err = errors.New("llm response did not enrich any dynamic fields")
-		report.LLMEnriched = false
-		report.LLMError = err.Error()
-		return report, err
+
+	if totalEnriched > 0 {
+		report.LLMEnriched = true
+		if len(batchErrors) > 0 {
+			report.LLMError = fmt.Sprintf("partial enrichment (%d/%d batches failed): %s", len(batchErrors), totalBatches, strings.Join(batchErrors, "; "))
+			return report, nil
+		}
+		report.LLMError = ""
+		return report, nil
 	}
-	report.LLMEnriched = true
-	report.LLMError = ""
-	return report, nil
+
+	report.LLMEnriched = false
+	if len(batchErrors) > 0 {
+		report.LLMError = strings.Join(batchErrors, "; ")
+	} else {
+		report.LLMError = "llm response did not enrich any dynamic fields"
+	}
+	return report, errors.New(report.LLMError)
 }
 
 func normalizeConfidence(c string) string {
