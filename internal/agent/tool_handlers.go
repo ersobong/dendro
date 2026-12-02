@@ -158,9 +158,15 @@ func (a *Agent) execQueryLogs(argsJSON string) (string, error) {
 		return "", errors.New("limit must be >= 0")
 	}
 	if limit == 0 {
-		limit = DefaultQueryLimit
-	} else if limit > MaxQueryLimit {
-		limit = MaxQueryLimit
+		limit = a.budget.QueryDefaultLimit
+		if limit <= 0 {
+			limit = DefaultQueryLimit
+		}
+	} else if limit > a.budget.QueryMaxLimit {
+		limit = a.budget.QueryMaxLimit
+		if limit <= 0 {
+			limit = MaxQueryLimit
+		}
 	}
 	offset := args.Offset
 	if offset < 0 {
@@ -173,7 +179,7 @@ func (a *Agent) execQueryLogs(argsJSON string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	formatted := formatRecords(res.Records)
+	formatted := a.formatRecords(res.Records)
 	out := struct {
 		TotalMatches  int               `json:"total_matches"`
 		ReturnedCount int               `json:"returned_count"`
@@ -262,24 +268,32 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 	if args.LineNum < 0 || int64(args.LineNum) > math.MaxUint32 {
 		return "", fmt.Errorf("line_num must be between 0 and %d", uint32(math.MaxUint32))
 	}
-	before := DefaultContextLines
+	maxContextLines := a.budget.ContextMaxLines
+	if maxContextLines <= 0 {
+		maxContextLines = MaxContextLines
+	}
+	defLines := DefaultContextLines
+	if defLines > maxContextLines {
+		defLines = maxContextLines
+	}
+	before := defLines
 	if args.Before != nil {
 		if *args.Before < 0 {
 			return "", errors.New("before must be >= 0")
 		}
 		before = *args.Before
-		if before > MaxContextLines {
-			before = MaxContextLines
+		if before > maxContextLines {
+			before = maxContextLines
 		}
 	}
-	after := DefaultContextLines
+	after := defLines
 	if args.After != nil {
 		if *args.After < 0 {
 			return "", errors.New("after must be >= 0")
 		}
 		after = *args.After
-		if after > MaxContextLines {
-			after = MaxContextLines
+		if after > maxContextLines {
+			after = maxContextLines
 		}
 	}
 	var ts time.Time
@@ -302,6 +316,10 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 		return "", errors.New("file and line_num (> 0) are required when window is not set")
 	}
 
+	maxWindowResults := a.budget.ContextMaxWindowResults
+	if maxWindowResults <= 0 {
+		maxWindowResults = MaxContextWindowResults
+	}
 	res, err := a.store.GetContext(store.ContextRequest{
 		File:      strings.TrimSpace(args.File),
 		LineNum:   uint32(args.LineNum),
@@ -309,21 +327,21 @@ func (a *Agent) execGetLogContext(argsJSON string) (string, error) {
 		After:     after,
 		Timestamp: ts,
 		Window:    win,
-		Limit:     MaxContextWindowResults + 1,
+		Limit:     maxWindowResults + 1,
 	})
 	if err != nil {
 		return "", err
 	}
-	truncated := len(res.Records) > MaxContextWindowResults
+	truncated := len(res.Records) > maxWindowResults
 	if truncated {
-		res.Records = res.Records[:MaxContextWindowResults]
+		res.Records = res.Records[:maxWindowResults]
 	}
 	var target *formattedRecord
 	if res.Target != nil {
-		tr := formatRecord(*res.Target)
+		tr := a.formatRecord(*res.Target)
 		target = &tr
 	}
-	records := formatRecords(res.Records)
+	records := a.formatRecords(res.Records)
 	out := struct {
 		Target    *formattedRecord  `json:"target,omitempty"`
 		Count     int               `json:"count"`
@@ -423,15 +441,19 @@ func parseWindowDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-func formatRecords(records []store.LogRecord) []formattedRecord {
+func (a *Agent) formatRecords(records []store.LogRecord) []formattedRecord {
 	out := make([]formattedRecord, 0, len(records))
 	for _, rec := range records {
-		out = append(out, formatRecord(rec))
+		out = append(out, a.formatRecord(rec))
 	}
 	return out
 }
 
-func formatRecord(rec store.LogRecord) formattedRecord {
+func (a *Agent) formatRecord(rec store.LogRecord) formattedRecord {
+	previewRunes := a.budget.MaxLinePreviewRunes
+	if previewRunes <= 0 {
+		previewRunes = MaxLinePreviewRunes
+	}
 	fr := formattedRecord{
 		Citation:   fmt.Sprintf("[%s:%d]", rec.RelPath, rec.LineNum),
 		File:       rec.RelPath,
@@ -440,9 +462,9 @@ func formatRecord(rec store.LogRecord) formattedRecord {
 		Host:       rec.Record.Host,
 		Service:    rec.Record.Service,
 		PID:        rec.Record.PID,
-		Message:    truncateRunes(rec.Record.Message, MaxLinePreviewRunes),
-		Fields:     truncateFields(rec.Record.Fields, MaxLinePreviewRunes),
-		RawPreview: truncateRunes(rec.RawLine, MaxLinePreviewRunes),
+		Message:    truncateRunes(rec.Record.Message, previewRunes),
+		Fields:     truncateFields(rec.Record.Fields, previewRunes),
+		RawPreview: truncateRunes(rec.RawLine, previewRunes),
 	}
 	if rec.Record.HasTimestamp {
 		fr.Timestamp = rec.Record.Timestamp.UTC().Format(time.RFC3339Nano)

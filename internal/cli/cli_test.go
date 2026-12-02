@@ -151,6 +151,10 @@ func TestInspectGracefulDegradation(t *testing.T) {
 func TestAskToolCalling(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		var req llm.ChatRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		turn := int(calls.Add(1))
@@ -203,6 +207,10 @@ func TestChatREPL(t *testing.T) {
 	var requests [][]llm.Message
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
 		var req llm.ChatRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		requests = append(requests, req.Messages)

@@ -8,24 +8,24 @@
 
 - **Zero‑Prompt Multi‑Format Ingestion** – Accepts single files or recursive directories of:
   - JSON / JSONL
-  - RFC 5424 syslog (with structured data)
-  - RFC 3164 BSD syslog
+  - RFC 5424 syslog (with structured data)
+  - RFC 3164 BSD syslog
   - Timestamped text + `logfmt`
 
-- **Automatic Timestamp Detection & UTC Normalization** – Supports RFC 3339 / ISO‑8601, BSD syslog (with smart reference‑year and leap‑year/rollover inference), Apache CLF, RFC 1123/2822, slash dates, and Unix epochs (`s`, `ms`, `us`, `ns`).  Per‑file `O(1)` layout caching keeps detection fast.
+- **Automatic Timestamp Detection & UTC Normalization** – Supports RFC 3339 / ISO‑8601, BSD syslog (with smart reference‑year and leap‑year/rollover inference), Apache CLF, RFC 1123/2822, slash dates, and Unix epochs (`s`, `ms`, `us`, `ns`).  Per‑file `O(1)` layout caching keeps detection fast.
 
-- **Scale‑Agnostic Hybrid Architecture** – Compact in‑memory metadata + byte‑offset indexing (`os.File.ReadAt`) and bounded head+reservoir sampling.  Handles both small snippets and multi‑gigabyte logs within a 64K-token LLM context window.
+- **Scale‑Agnostic Hybrid Architecture & Adaptive Context Budgeting** – Compact in‑memory metadata + byte‑offset indexing (`os.File.ReadAt`) and bounded head+reservoir sampling.  Automatically adapts prompt sizes, query limits, and line truncation across context windows from **8K tokens** (3B–8B models such as **IBM Granite 4.2 8B / 3B**) to **64K+ tokens**.
 
-- **Schema Discovery & Educated Field Inference** – Deterministic canonical field identification (`timestamp`, `severity`, `host`, `service`, `pid`, `message`) plus statistical dynamic field profiling.  LLM‑inferred semantic descriptions and confidence scores are attached.
+- **Batched Schema Discovery & Educated Field Inference** – Deterministic canonical field identification (`timestamp`, `severity`, `host`, `service`, `pid`, `message`) plus statistical dynamic field profiling.  LLM‑inferred semantic descriptions and confidence scores are attached using context-budgeted batching (`SchemaBatchSize` = 8 fields/batch in 8K mode) with graceful partial-batch fallback.
 
-- **Grounded Natural‑Language Q&A & Timeline Correlation** – A tool‑calling investigation agent with the following tools:
+- **Grounded Natural‑Language Q&A & Small‑Model Resilience** – A tool‑calling investigation agent with compact flat schemas (< 800 tokens across all 5 tools):
   - `get_log_overview`
   - `get_inferred_schema`
   - `query_logs`
   - `aggregate_logs`
   - `get_log_context`
 
-  Answers include `[file:line]` citations.
+  Includes rolling tool-output compaction, atomic oldest-turn eviction, empty-response / `finish_reason: "length"` auto-compact retry with snapshot rollback, and resilient fallback tool-call parsing (`<tool_call>`, `[TOOL_CALLS]`, fenced/raw JSON, object/double-encoded arguments) for 3B–8B models.  Answers include `[file:line]` citations.
 
 ## CLI Commands
 
@@ -33,15 +33,15 @@
 # Inspect logs – deterministic, no LLM
 $ dendro inspect <path> [--no-llm] [--json]
 
-# Ask a question – uses LLM by default
-$ dendro ask <path> "<question>"
+# Ask a question – uses LLM by default (auto-detects context window or pass --context-window)
+$ dendro ask <path> "<question>" [--context-window 8192]
 
 # Interactive chat – REPL with commands
-$ dendro chat <path>
+$ dendro chat <path> [--context-window 8192]
 # REPL commands: /overview, /files, /schema, /model, /reset, /help, /quit
 ```
 
-All Track 001 CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
+All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
 
 ## Configuration & Precedence
 
@@ -54,29 +54,33 @@ Dendro resolves configuration in the following order (highest precedence last):
      "model": "ggml-org/gpt-oss-20b-GGUF:mxfp4",
      "api_key": "local-key",
      "timeout_seconds": 180,
-     "max_turns": 12
+     "max_turns": 12,
+     "context_window": 0
    }
    ```
-2. **Config file** – `.dendro.json` in the working directory, `~/.config/dendro/config.json`, or a path supplied with `--config <path>`.  Example:
+   When `context_window` is `0` (auto-detect), Dendro probes `<base_url>/models` (`max_model_len`, `context_length`, `context_window`, `n_ctx`, `meta.n_ctx_train`), `<origin>/props`, and `<origin>/api/show`, falling back to `8192` tokens for small-model identifiers (`granite`, `3b`, `7b`, `8b`, `mini`, `phi`) and `65536` otherwise.
+2. **Config file** – `.dendro.json` in the working directory, `~/.config/dendro/config.json`, or a path supplied with `--config <path>`.  Example for an 8K local model:
    ```json
    {
-     "base_url": "http://localhost:11434/v1"
+     "base_url": "http://localhost:11434/v1",
+     "model": "granite4.2:8b",
+     "context_window": 8192
    }
    ```
-3. **Environment variables** – `DENDRO_BASE_URL` / `OPENAI_BASE_URL`, `DENDRO_MODEL` / `OPENAI_MODEL`, `DENDRO_API_KEY` / `OPENAI_API_KEY`, `DENDRO_TIMEOUT_SECONDS`, `DENDRO_MAX_TURNS`.
-4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--no-llm`, `--json`.
+3. **Environment variables** – `DENDRO_BASE_URL` / `OPENAI_BASE_URL`, `DENDRO_MODEL` / `OPENAI_MODEL`, `DENDRO_API_KEY` / `OPENAI_API_KEY`, `DENDRO_TIMEOUT_SECONDS`, `DENDRO_MAX_TURNS`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`.
+4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--context-window`, `--no-llm`, `--json`.
 
 ## Project Structure & Development Quickstart
 
 ```
 ├── cmd/dendro/          # CLI entry point
 ├── conductor/           # Tracks, product docs, workflow
-├── internal/config/     # Configuration handling
+├── internal/config/     # Configuration & context-budget policy
 ├── internal/parser/     # Log parsing logic
 ├── internal/store/      # In‑memory store & query engine
-├── internal/schema/     # Schema inference
-├── internal/llm/        # LLM abstraction
-├── internal/agent/      # Investigation agent
+├── internal/schema/     # Schema inference & batched LLM enrichment
+├── internal/llm/        # LLM client & context-window auto-detection
+├── internal/agent/      # Investigation agent, compaction & tool parser
 ├── internal/cli/        # CLI helpers
 ├── testdata/            # Sample logs for tests
 ├── LICENSE
@@ -85,7 +89,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── CONTRIBUTING.md
 ```
 
-> **Status**: all 6 checkpoints of Track 001 are complete.
+> **Status**: Track 001 (Core Engine) and Track 002 (Small LLM & 8K Context Window Support) are complete.
 
 ### Build, Format, Vet, Test
 
@@ -110,4 +114,3 @@ $ ./bin/dendro chat testdata/mixed
 ```
 
 For contribution guidelines, see the [CONTRIBUTING.md](CONTRIBUTING.md) file.  The project is licensed under the MIT license – see the [LICENSE](LICENSE) file.
-

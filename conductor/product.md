@@ -12,7 +12,7 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
 ## 2. Target Audience & Use Cases
 - **Developers & SREs debugging incidents**: Quickly correlate events across multiple log files (e.g., application JSONL logs + system `/var/log/syslog` files) within a specific time window.
 - **Security & Operations analysts exploring unfamiliar logs**: Discover what fields exist in an unknown log dump, distinguish standard fields (timestamp, severity, host, service, pid, message) from domain-specific or opaque fields, and get educated, confidence-scored semantic guesses for custom keys or positional tokens.
-- **Privacy- and cost-conscious engineering teams**: Analyze sensitive production logs completely on-premises/LAN using a local GPU model (`gpt-oss-20b`) with optional fallback to any OpenAI-compatible cloud endpoint.
+- **Privacy- and cost-conscious engineering teams**: Analyze sensitive production logs completely on-premises/LAN using local models (from 3B–8B 8K-context models like IBM Granite 4.2 8B/3B up to 20B+ 64K-context models) with optional fallback to any OpenAI-compatible cloud endpoint.
 
 ---
 
@@ -42,16 +42,22 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
   - Automatically identify canonical fields: `timestamp`, `level`/`severity`, `host`, `service`/`app`, `pid`/`procid`, `message`, and structured key-value attributes.
   - Collect statistical profiles per field: presence ratio (% of lines), inferred primitive type (`string`, `int`, `float`, `bool`, `ip`, `uuid`, `timestamp`, `url`, `enum`), cardinality estimate, and representative sample values.
 - **LLM-Assisted Semantic Field Guesses**:
-  - Feed a compact statistical summary + representative log samples to the configured LLM to generate **educated semantic guesses** for non-obvious or domain-specific fields (e.g., `req_dur_ms` -> *"HTTP request latency in milliseconds"*, `x_ trace_id` / positional token #4 -> *"Distributed trace correlation ID"*, confidence score `high`/`medium`/`low`, and rationale).
+  - Feed a compact statistical summary + representative log samples to the configured LLM to generate **educated semantic guesses** for non-obvious or domain-specific fields (e.g., `req_dur_ms` -> *"HTTP request latency in milliseconds"*, `x_trace_id` / positional token #4 -> *"Distributed trace correlation ID"*, confidence score `high`/`medium`/`low`, and rationale).
+- **Batched Inference for Small Models (8K Context Windows)**:
+  - Automatically splits dynamic field inference into context-budgeted batches (e.g., 8 fields/batch with 3 truncated sample lines in 8K mode for 3B–8B models like IBM Granite 4.2 8B/3B) and merges partial batch successes cleanly.
 
 ### 3.4 Hybrid Agentic Natural-Language Q&A & Timeline Correlation
 - **Tool-Calling Investigation Loop**:
-  - Instead of stuffing entire log files into the prompt, the LLM agent is equipped with deterministic local query tools:
+  - Instead of stuffing entire log files into the prompt, the LLM agent is equipped with deterministic local query tools using compact flat schemas (< 800 tokens total across all 5 tools):
     - `get_log_overview`: Summary of ingested files, line counts, format types, time bounds, and severity breakdown.
     - `get_inferred_schema`: Canonical and inferred fields with sample values and semantic descriptions.
-    - `query_logs`: Filter across one or all files by normalized time range (`start_time`, `end_time`), severity level, file path, field key/value predicates, or substring/regex match, with pagination/limits.
+    - `query_logs`: Filter across one or all files by normalized time range (`start_time`, `end_time`), severity level, file path, field key/value predicates, or substring/regex match, with budget-scaled pagination/limits.
     - `aggregate_logs`: Group and count records by field, severity, file, or time bucket (e.g., error counts per minute or top status codes).
     - `get_log_context`: Retrieve surrounding lines (`±N` lines by line number or `±Δt` window across files) around a specific file and line number for cross-file root-cause correlation.
+- **8K Context Management & Small-Model Resilience**:
+  - Automatically compacts older `role: "tool"` outputs and atomically evicts oldest completed Q&A turns before exceeding the resolved input byte budget.
+  - Recovers from empty or `finish_reason: "length"` responses via aggressive compaction and a single retry, rolling back cleanly on repeated failure without poisoning session history.
+  - Extracts fallback tool calls (`<tool_call>`, `[TOOL_CALLS]`, standalone fenced/raw JSON, and object/double-encoded arguments) emitted by 3B–8B models.
 - **Grounded Answers with Citations**:
   - Every factual claim or event referenced in an answer must cite the source file path and line number(s) (e.g., `[auth.log:1420]`, `[api.jsonl:88-92]`).
 
@@ -60,15 +66,17 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
   - `dendro inspect <path>`: Output the discovered schema, timestamp format, time range, severity breakdown, and LLM-inferred field descriptions (supports human-readable table/Markdown and `--json`).
   - `dendro ask <path> "<question>"`: Run a one-shot natural-language query against the file or directory and print the grounded answer with citations.
 - **Interactive REPL / Chat Session**:
-  - `dendro chat <path>`: Launch an interactive terminal session where the file/directory is indexed/profiled once on startup, allowing multi-turn follow-up questions, slash commands (`/schema`, `/files`, `/time <start> <end>`, `/model`, `/help`, `/quit`), and conversational investigation.
+  - `dendro chat <path>`: Launch an interactive terminal session where the file/directory is indexed/profiled once on startup, allowing multi-turn follow-up questions, slash commands (`/overview`, `/files`, `/schema`, `/model`, `/reset`, `/help`, `/quit`), and conversational investigation.
 
 ### 3.6 OpenAI-Compatible Provider Configuration
 - **Default Configuration**:
   - Base URL: `http://localhost:11434/v1`
   - Model: `ggml-org/gpt-oss-20b-GGUF:mxfp4`
   - API Key: `local-key`
+  - Context Window: `0` (auto-detect via `/v1/models`, `/props`, `/api/show`, falling back to `8192` for `granite`/`3b`/`7b`/`8b`/`mini`/`phi` and `65536` otherwise)
 - **Universal Compatibility & Local Overrides**:
-  - Configurable via a local configuration file (e.g., `.dendro.json` / `~/.config/dendro/config.json`, gitignored in the workspace for machine-specific endpoints), environment variables (`DENDRO_BASE_URL`, `DENDRO_MODEL`, `DENDRO_API_KEY` or standard `OPENAI_BASE_URL`, `OPENAI_API_KEY`), or CLI flags (`--config`, `--base-url`, `--model`, `--api-key`, `--timeout`) so it works seamlessly with any OpenAI-compatible local or cloud server.
+  - Supports **8K to 64K+ context windows** (including 3B–8B models such as **IBM Granite 4.2 8B / 3B**) via `--context-window`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`, `.dendro.json` `"context_window"`, or automatic provider detection.
+  - Configurable via a local configuration file (e.g., `.dendro.json` / `~/.config/dendro/config.json`, gitignored in the workspace for machine-specific endpoints), environment variables (`DENDRO_BASE_URL`, `DENDRO_MODEL`, `DENDRO_API_KEY`, `DENDRO_CONTEXT_WINDOW` or standard `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_CONTEXT_WINDOW`), or CLI flags (`--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--context-window`) so it works seamlessly with any OpenAI-compatible local or cloud server.
 
 ---
 
@@ -76,3 +84,25 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
 - Real-time distributed log shipping / daemon ingestion (e.g., acting as a network syslog server or Fluentd replacement).
 - Graphical web frontend or heavy external database servers (e.g., Elasticsearch/ClickHouse clusters).
 - Requiring vector embeddings or an external embedding model to function.
+- Relying on external services for core parsing or indexing.
+
+---
+
+## 5. Roadmap & Milestones
+- **MVP (v0.1)**: Basic CLI, JSONL ingestion, timestamp parsing, schema inference, simple LLM query.
+- **v0.2**: Syslog support, logfmt parsing, multi-file indexing.
+- **v0.3**: Agentic tool-calling, citation generation, context window handling.
+- **v0.4**: Interactive REPL, advanced query tools, performance tuning.
+- **v0.5**: Full feature set, documentation, CI/CD, packaging.
+
+---
+
+## 6. Contributing & Community
+- All contributions welcome! Please open issues or PRs.
+- Follow the coding standards and tests as described in the repository.
+- Documentation updates are appreciated.
+
+---
+
+## 7. License
+MIT

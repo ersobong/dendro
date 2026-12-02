@@ -213,7 +213,12 @@ func runAsk(ctx context.Context, pos []string, cfg config.Config, stdout io.Writ
 	defer st.Close()
 
 	client := llm.NewClient(cfg)
-	ag, err := agent.New(st, client, agent.AgentOptions{MaxTurns: cfg.MaxTurns})
+	ctxTokens, _ := client.DetectContextWindow(ctx)
+	budget := config.BudgetForContextWindow(ctxTokens)
+	ag, err := agent.New(st, client, agent.AgentOptions{
+		MaxTurns:      cfg.MaxTurns,
+		ContextBudget: &budget,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to create agent: %w", err)
 	}
@@ -264,9 +269,12 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 	rep := schema.ProfileStore(st)
 
 	client := llm.NewClient(cfg)
+	ctxTokens, _ := client.DetectContextWindow(ctx)
+	budget := config.BudgetForContextWindow(ctxTokens)
 	ag, err := agent.New(st, client, agent.AgentOptions{
-		MaxTurns: cfg.MaxTurns,
-		Schema:   &rep,
+		MaxTurns:      cfg.MaxTurns,
+		Schema:        &rep,
+		ContextBudget: &budget,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create agent: %w", err)

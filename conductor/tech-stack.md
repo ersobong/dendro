@@ -45,7 +45,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
 ### 2.2 Format & Timestamp Parser (`internal/parser`)
 - **Format Auto-Detection**:
   - Inspects lines per file (and falls back per-line for mixed logs):
-    1. **JSONL / JSON**: Lines starting with `{` and valid JSON objects. Extracts standard fields via heuristic synonym maps (`timestamp`/`@timestamp`/`ts`/`time`/`date`, `level`/`severity`/`lvl`/`log.level`, `message`/`msg`/`log`, `service`/`app`/`logger`, `host`/`hostname`, `pid`) and treats all remaining keys (including flattened dotted paths like `http.status_code`) as candidate dynamic fields.
+    1. **JSONL / JSON**: Lines starting with `{` and valid JSON objects. Extracts standard fields via heuristic synonym maps (`timestamp`/`@timestamp`/`ts`/`time`/`date`, `level`/`severity`/`lvl`/`log.level`, `message`/`msg`/`log`, `service`/`app`/`logger`, `host`/`hostname`, `pid`/`procid`) and treats all remaining keys (including flattened dotted paths like `http.status_code`) as candidate dynamic fields.
     2. **Syslog RFC 5424**: `<PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [STRUCTURED-DATA] MSG`. Parses structured data `[id k="v" ...]` and any trailing `key=value` or JSON payload in `MSG`.
     3. **Syslog RFC 3164 & Common Text Logs**: `TIMESTAMP HOSTNAME APP[PID]: MSG` or `TIMESTAMP [LEVEL] APP: MSG`. Extracts trailing `key=value` pairs (logfmt) or inline patterns (IP addresses, HTTP status/method, durations, UUIDs) as candidate fields.
 - **Zero-Prompt Timestamp Engine**:
@@ -55,8 +55,8 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
 ### 2.3 Schema Discovery & Educated Field Inference (`internal/schema`)
 - **Deterministic Field Profiler**:
   - Tracks field name, source (`canonical`, `json_key`, `syslog_sd`, `logfmt_kv`, `extracted_token`), value data type distribution, non-null presence %, approximate distinct count, min/max (for numbers/timestamps), and up to 5 anonymized/truncated sample values.
-- **LLM Semantic Inference**:
-  - Sends the structured field profile + 5-10 diverse sample log lines to the OpenAI-compatible LLM using a structured JSON schema prompt.
+- **Batched & Context-Budgeted LLM Semantic Inference**:
+  - Uses `config.ContextBudget` (`EnrichWithLLMBudget`) to split dynamic fields into context-sized batches (`SchemaBatchSize` = 8 in 8K mode vs. 30 in 64K mode) and cap sample lines (`SchemaSampleLines` / `SchemaSampleChars`) with a compact prompt for 3B–8B models and graceful partial-batch fallback.
   - Produces for each field:
     - `field_name`
     - `category` (`core` vs `inferred`)
@@ -67,46 +67,49 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
 
 ### 2.4 OpenAI-Compatible Client & Tool-Calling Agent (`internal/llm`, `internal/agent`)
 - **Pure-Go HTTP Client (`internal/llm`)**:
-  - Talks directly to `<base_url>/chat/completions` and `<base_url>/models` using standard `net/http`.
-  - Supports OpenAI tool-calling (`tools`, `tool_calls`, `role: "tool"`).
+  - Talks directly to `<base_url>/chat/completions`, `<base_url>/models`, `<origin>/props`, and `<origin>/api/show` using standard `net/http`.
+  - Supports OpenAI tool-calling (`tools`, `tool_calls`, `role: "tool"`) and automatic context-window probing (`DetectContextWindow`).
   - Supports configurable parameters (resolved from code defaults -> local config file `.dendro.json` -> environment variables -> CLI flags):
     - `BaseURL`: default `http://localhost:11434/v1`
     - `Model`: default `ggml-org/gpt-oss-20b-GGUF:mxfp4`
     - `APIKey`: default `local-key`
     - `Timeout`: default `180s`
     - `MaxTurns`: default `12` tool-calling turns per question
-- **Context-Window Guardrails**:
-  - Designed specifically around a **64K token context budget** (typical for local `gpt-oss-20b`):
-    - Tool outputs are automatically capped and paginated (e.g., max 50-100 matching log lines per tool call, with truncated ultra-long lines and summary counts of total matches).
-    - Encourages the agent to use `aggregate_logs` and narrow `query_logs` filters (time windows, severities, field filters) rather than dumping raw logs.
+    - `ContextWindow`: `--context-window` (`0` = auto-detect, falling back to `8192` for `granite`/`3b`/`7b`/`8b`/`mini`/`phi` and `65536` otherwise)
+- **Adaptive Context-Window Guardrails & Small-Model Resilience (`8K`–`64K+`)**:
+  - `config.BudgetForContextWindow` scales `MaxInputBytes`, `QueryDefaultLimit` (`15` in 8K vs. `50` in 64K), `QueryMaxLimit` (`25` vs. `100`), `ContextMaxLines`, `ContextMaxWindowResults`, and `MaxLinePreviewRunes` (`200` vs. `500`).
+  - **Compact Tool Schemas**: All 5 tool definitions stay flat and concise (< 800 tokens / < 2,800 JSON bytes).
+  - **Rolling History Compaction & Atomic Eviction (`internal/agent/compaction.go`)**: Summarizes older `role: "tool"` payloads (`[truncated older tool output to fit context window; re-query if needed]`) and atomically evicts oldest completed Q&A turns before exceeding `MaxInputBytes`.
+  - **Empty-Response & Length Recovery**: Never appends blank assistant messages; triggers aggressive compaction + single retry on empty or `finish_reason: "length"` responses, with defensive snapshot rollback on failure.
+  - **Resilient Tool-Call Parsing (`internal/agent/tool_parser.go`)**: Extracts `<tool_call>`, `[TOOL_CALLS]`, and standalone fenced/raw JSON tool calls emitted in `message.content` by 3B–8B models (such as IBM Granite 4.2 8B/3B) and normalizes object, double-encoded, and null arguments.
 
 ---
 
 ## 3. Project Directory Structure
 
 ```text
-dendro/
-├── cmd/
-│   └── dendro/
-│       └── main.go              # Entrypoint & CLI subcommand routing (inspect, ask, chat)
-├── conductor/
-│   ├── product.md               # Product vision & requirements
-│   ├── tech-stack.md            # Technical architecture & stack decisions
-│   ├── workflow.md              # Spec-driven development & testing workflow
-│   ├── tracks.md                # Registry of development tracks
-│   └── tracks/                  # Detailed per-track spec.md & plan.md files
-├── internal/
-│   ├── config/                  # CLI flags & env var configuration loader
-│   ├── parser/                  # Timestamp auto-detector, JSONL, RFC3164/5424 & logfmt parsers
-│   ├── schema/                  # Deterministic field profiler & LLM semantic field inferrer
-│   ├── store/                   # Streaming log indexer, byte-offset reader & query/aggregation engine
-│   ├── llm/                     # OpenAI-compatible HTTP client (/models, /chat/completions with tools)
-│   ├── agent/                   # Tool-calling log investigation loop & tool definitions
-│   └── cli/                     # One-shot commands (inspect, ask) & interactive REPL (chat)
-├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
-├── LICENSE                      # MIT License
-├── go.mod
-└── README.md
+ dndro/
+ ├── cmd/
+ │   └── dendro/
+ │       └── main.go              # Entrypoint & CLI subcommand routing (inspect, ask, chat)
+ ├── conductor/
+ │   ├── product.md               # Product vision & requirements
+ │   ├── tech-stack.md            # Technical architecture & stack decisions
+ │   ├── workflow.md              # Spec-driven development & testing workflow
+ │   ├── tracks.md                # Registry of development tracks
+ │   └── tracks/                  # Detailed per-track spec.md & plan.md files
+ ├── internal/
+ │   ├── config/                  # CLI flags, env vars & ContextBudget policy loader
+ │   ├── parser/                  # Timestamp auto-detector, JSONL, RFC3164/5424 & logfmt parsers
+ │   ├── schema/                  # Deterministic field profiler & batched LLM semantic field inferrer
+ │   ├── store/                   # Streaming log indexer, byte-offset reader & query/aggregation engine
+ │   ├── llm/                     # OpenAI-compatible HTTP client & context-window auto-detection
+ │   ├── agent/                   # Tool-calling investigation loop, compaction & fallback tool parser
+ │   └── cli/                     # One-shot commands (inspect, ask) & interactive REPL (chat)
+ ├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
+ ├── LICENSE                      # MIT License
+ ├── go.mod
+ └── README.md
 ```
 
 ---

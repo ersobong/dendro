@@ -41,8 +41,9 @@ type AnswerResult struct {
 
 // AgentOptions configures an Agent instance.
 type AgentOptions struct {
-	MaxTurns int
-	Schema   *schema.SchemaReport
+	MaxTurns      int
+	Schema        *schema.SchemaReport
+	ContextBudget *config.ContextBudget
 }
 
 // Agent orchestrates multi-turn tool-calling log investigations.
@@ -55,7 +56,54 @@ type Agent struct {
 	client   *llm.Client
 	schema   schema.SchemaReport
 	maxTurns int
+	budget   config.ContextBudget
 	messages []llm.Message
+}
+
+func normalizeContextBudget(b *config.ContextBudget) config.ContextBudget {
+	if b == nil {
+		return config.BudgetForContextWindow(config.DefaultContextWindow)
+	}
+	cw := b.ContextWindow
+	if cw <= 0 {
+		cw = config.DefaultContextWindow
+	}
+	def := config.BudgetForContextWindow(cw)
+	out := *b
+	if out.ContextWindow <= 0 {
+		out.ContextWindow = def.ContextWindow
+	}
+	if out.ReserveOutputTokens <= 0 {
+		out.ReserveOutputTokens = def.ReserveOutputTokens
+	}
+	if out.MaxInputBytes <= 0 {
+		out.MaxInputBytes = def.MaxInputBytes
+	}
+	if out.SchemaBatchSize <= 0 {
+		out.SchemaBatchSize = def.SchemaBatchSize
+	}
+	if out.SchemaSampleLines <= 0 {
+		out.SchemaSampleLines = def.SchemaSampleLines
+	}
+	if out.SchemaSampleChars <= 0 {
+		out.SchemaSampleChars = def.SchemaSampleChars
+	}
+	if out.QueryDefaultLimit <= 0 {
+		out.QueryDefaultLimit = def.QueryDefaultLimit
+	}
+	if out.QueryMaxLimit <= 0 {
+		out.QueryMaxLimit = def.QueryMaxLimit
+	}
+	if out.ContextMaxLines <= 0 {
+		out.ContextMaxLines = def.ContextMaxLines
+	}
+	if out.ContextMaxWindowResults <= 0 {
+		out.ContextMaxWindowResults = def.ContextMaxWindowResults
+	}
+	if out.MaxLinePreviewRunes <= 0 {
+		out.MaxLinePreviewRunes = def.MaxLinePreviewRunes
+	}
+	return out
 }
 
 // New creates a new investigation Agent backed by st and client.
@@ -69,6 +117,7 @@ func New(st *store.Store, client *llm.Client, opts ...AgentOptions) (*Agent, err
 	maxTurns := config.DefaultMaxTurns
 	var rep schema.SchemaReport
 	hasSchema := false
+	budget := normalizeContextBudget(nil)
 	if len(opts) > 0 {
 		if opts[0].MaxTurns > 0 {
 			maxTurns = opts[0].MaxTurns
@@ -76,6 +125,9 @@ func New(st *store.Store, client *llm.Client, opts ...AgentOptions) (*Agent, err
 		if opts[0].Schema != nil {
 			rep = cloneSchemaReport(*opts[0].Schema)
 			hasSchema = true
+		}
+		if opts[0].ContextBudget != nil {
+			budget = normalizeContextBudget(opts[0].ContextBudget)
 		}
 	}
 	if !hasSchema {
@@ -86,6 +138,7 @@ func New(st *store.Store, client *llm.Client, opts ...AgentOptions) (*Agent, err
 		client:   client,
 		schema:   rep,
 		maxTurns: maxTurns,
+		budget:   budget,
 		messages: []llm.Message{{Role: "system", Content: systemPrompt}},
 	}, nil
 }
@@ -161,47 +214,81 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 		return AnswerResult{}, errors.New("question must not be empty")
 	}
 
-	initialLen := len(a.messages)
+	snapshot := a.History()
 	rollback := func() {
-		a.messages = append([]llm.Message(nil), a.messages[:initialLen]...)
+		a.messages = snapshot
 	}
 
 	a.messages = append(a.messages, llm.Message{Role: "user", Content: trimmed})
 
 	tools := Tools()
+	toolsBytes := estimateToolsBytes(tools)
 	totalToolCalls := 0
 	var trace []ToolExecution
 
 	for turn := 1; turn <= a.maxTurns; turn++ {
-		resp, err := a.client.ChatCompletion(ctx, llm.ChatRequest{
-			Messages: a.messages,
-			Tools:    tools,
-		})
-		if err != nil {
-			rollback()
-			return AnswerResult{
-				TurnsUsed: turn - 1,
-				ToolCalls: totalToolCalls,
-				ToolTrace: trace,
-			}, err
+		var msg llm.Message
+		retriedEmpty := false
+		for {
+			a.compactHistoryForBudget(toolsBytes)
+			resp, err := a.client.ChatCompletion(ctx, llm.ChatRequest{
+				Messages: a.messages,
+				Tools:    tools,
+			})
+			if err != nil {
+				rollback()
+				return AnswerResult{
+					TurnsUsed: turn - 1,
+					ToolCalls: totalToolCalls,
+					ToolTrace: trace,
+				}, err
+			}
+			if len(resp.Choices) == 0 {
+				rollback()
+				return AnswerResult{
+					TurnsUsed: turn - 1,
+					ToolCalls: totalToolCalls,
+					ToolTrace: trace,
+				}, errors.New("llm returned no choices")
+			}
+
+			choice := resp.Choices[0]
+			msg = choice.Message
+			if strings.TrimSpace(msg.Role) == "" {
+				msg.Role = "assistant"
+			}
+
+			extractAndNormalizeToolCalls(&msg)
+
+			emptyContent := strings.TrimSpace(msg.Content) == ""
+			if len(msg.ToolCalls) == 0 && (emptyContent || (strings.EqualFold(choice.FinishReason, "length") && emptyContent)) {
+				if !retriedEmpty {
+					retriedEmpty = true
+					a.compactHistoryAggressive(toolsBytes)
+					continue
+				}
+				rollback()
+				return AnswerResult{
+					TurnsUsed: turn,
+					ToolCalls: totalToolCalls,
+					ToolTrace: trace,
+				}, fmt.Errorf("llm returned an empty response (finish_reason=%q); run /reset or check --context-window", choice.FinishReason)
+			}
+			break
 		}
 
-		choice := resp.Choices[0].Message
-		if strings.TrimSpace(choice.Role) == "" {
-			choice.Role = "assistant"
-		}
-		a.messages = append(a.messages, choice)
+		a.messages = append(a.messages, msg)
 
-		if len(choice.ToolCalls) == 0 {
+		if len(msg.ToolCalls) == 0 {
 			return AnswerResult{
-				Answer:    strings.TrimSpace(choice.Content),
+				Answer:    strings.TrimSpace(msg.Content),
 				TurnsUsed: turn,
 				ToolCalls: totalToolCalls,
 				ToolTrace: trace,
 			}, nil
 		}
 
-		for _, tc := range choice.ToolCalls {
+		for _, tc := range msg.ToolCalls {
 			totalToolCalls++
 			out, toolErr := a.ExecuteTool(tc.Function.Name, tc.Function.Arguments)
 			isErr := false

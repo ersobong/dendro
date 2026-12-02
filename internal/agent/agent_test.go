@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	// "reflect"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -127,6 +129,7 @@ func TestExecuteTools(t *testing.T) {
 	var qRes struct {
 		TotalMatches  int               `json:"total_matches"`
 		ReturnedCount int               `json:"returned_count"`
+		Limit         int               `json:"limit"`
 		HasMore       bool              `json:"has_more"`
 		Records       []formattedRecord `json:"records"`
 	}
@@ -144,13 +147,20 @@ func TestExecuteTools(t *testing.T) {
 		t.Errorf("raw_preview truncation failed: runes=%d valid=%v", utf8.RuneCountInString(rec.RawPreview), utf8.ValidString(rec.RawPreview))
 	}
 
-	// Limit clamping (>50 clamped to 50)
-	bulkOut, err := ag.ExecuteTool("query_logs", `{"file_pattern":"bulk.log","limit":100}`)
+	// Default limit (50) and max clamping (>100 clamped to 100) in 64K mode
+	bulkDefOut, err := ag.ExecuteTool("query_logs", `{"file_pattern":"bulk.log"}`)
 	if err != nil {
-		t.Fatalf("query_logs bulk: %v", err)
+		t.Fatalf("query_logs bulk default: %v", err)
 	}
-	if err := json.Unmarshal([]byte(bulkOut), &qRes); err != nil || qRes.TotalMatches != 60 || qRes.ReturnedCount != 50 || !qRes.HasMore {
-		t.Fatalf("expected limit clamped to 50 with has_more=true, got %+v err=%v", qRes, err)
+	if err := json.Unmarshal([]byte(bulkDefOut), &qRes); err != nil || qRes.TotalMatches != 60 || qRes.ReturnedCount != 50 || qRes.Limit != 50 || !qRes.HasMore {
+		t.Fatalf("expected default limit 50 with has_more=true, got %+v err=%v", qRes, err)
+	}
+	bulkClampOut, err := ag.ExecuteTool("query_logs", `{"file_pattern":"bulk.log","limit":150}`)
+	if err != nil {
+		t.Fatalf("query_logs bulk clamp: %v", err)
+	}
+	if err := json.Unmarshal([]byte(bulkClampOut), &qRes); err != nil || qRes.TotalMatches != 60 || qRes.ReturnedCount != 60 || qRes.Limit != 100 || qRes.HasMore {
+		t.Fatalf("expected limit clamped to 100, got %+v err=%v", qRes, err)
 	}
 
 	// 4. aggregate_logs
@@ -607,5 +617,511 @@ func TestTruncateFieldsRecursive(t *testing.T) {
 	}
 	if in["nested"].(map[string]any)["deep"].(string) != longStr {
 		t.Errorf("input map was mutated")
+	}
+}
+
+func TestToolsCompactJSONSize(t *testing.T) {
+	tools := Tools()
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 tools, got %d", len(tools))
+	}
+	b, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatalf("json.Marshal(Tools()): %v", err)
+	}
+	if len(b) >= 2800 {
+		t.Fatalf("Tools() JSON too large: %d bytes (want < 2800)", len(b))
+	}
+	t.Logf("Tools() JSON size: %d bytes", len(b))
+
+	wantNames := map[string]bool{
+		"get_log_overview":    false,
+		"get_inferred_schema": false,
+		"query_logs":          false,
+		"aggregate_logs":      false,
+		"get_log_context":     false,
+	}
+	for _, tl := range tools {
+		if _, ok := wantNames[tl.Function.Name]; ok {
+			wantNames[tl.Function.Name] = true
+		}
+	}
+	for name, seen := range wantNames {
+		if !seen {
+			t.Errorf("missing expected tool %q", name)
+		}
+	}
+}
+
+func TestAgent8KBudgetScaling(t *testing.T) {
+	st := setupTestStore(t, true)
+	client := llm.NewClient(config.Config{BaseURL: "http://127.0.0.1:1"})
+	ag, err := New(st, client, AgentOptions{
+		ContextBudget: &config.ContextBudget{ContextWindow: config.SmallContextWindow},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var qRes struct {
+		TotalMatches  int               `json:"total_matches"`
+		ReturnedCount int               `json:"returned_count"`
+		Limit         int               `json:"limit"`
+		HasMore       bool              `json:"has_more"`
+		Records       []formattedRecord `json:"records"`
+	}
+
+	outDef, err := ag.ExecuteTool("query_logs", `{"file_pattern":"bulk.log"}`)
+	if err != nil {
+		t.Fatalf("query_logs default: %v", err)
+	}
+	if err := json.Unmarshal([]byte(outDef), &qRes); err != nil || qRes.Limit != 15 || qRes.ReturnedCount != 15 || !qRes.HasMore {
+		t.Fatalf("expected 8K default limit 15 with has_more=true, got %+v err=%v", qRes, err)
+	}
+
+	outMax, err := ag.ExecuteTool("query_logs", `{"file_pattern":"bulk.log","limit":100}`)
+	if err != nil {
+		t.Fatalf("query_logs max: %v", err)
+	}
+	if err := json.Unmarshal([]byte(outMax), &qRes); err != nil || qRes.Limit != 25 || qRes.ReturnedCount != 25 || !qRes.HasMore {
+		t.Fatalf("expected 8K max limit 25 with has_more=true, got %+v err=%v", qRes, err)
+	}
+
+	outLong, err := ag.ExecuteTool("query_logs", `{"file_pattern":"api.jsonl","severities":["ERROR"]}`)
+	if err != nil {
+		t.Fatalf("query_logs api.jsonl: %v", err)
+	}
+	if err := json.Unmarshal([]byte(outLong), &qRes); err != nil || len(qRes.Records) != 1 {
+		t.Fatalf("unexpected api.jsonl result: %s err=%v", outLong, err)
+	}
+	if got := utf8.RuneCountInString(qRes.Records[0].Message); got != 200 {
+		t.Errorf("expected 8K message truncation to 200 runes, got %d", got)
+	}
+	if got := utf8.RuneCountInString(qRes.Records[0].RawPreview); got != 200 {
+		t.Errorf("expected 8K raw_preview truncation to 200 runes, got %d", got)
+	}
+
+	ctxLineOut, err := ag.ExecuteTool("get_log_context", `{"file":"bulk.log","line_num":30,"before":25,"after":25}`)
+	if err != nil {
+		t.Fatalf("get_log_context line mode: %v", err)
+	}
+	var ctxRes struct {
+		Count     int               `json:"count"`
+		Truncated bool              `json:"truncated"`
+		Records   []formattedRecord `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(ctxLineOut), &ctxRes); err != nil || ctxRes.Count != 21 {
+		t.Fatalf("expected 21 context lines (10+1+10) in 8K mode, got %+v err=%v", ctxRes, err)
+	}
+
+	ctxWinOut, err := ag.ExecuteTool("get_log_context", `{"timestamp":"2025-05-01T11:00:30Z","window":"1m"}`)
+	if err != nil {
+		t.Fatalf("get_log_context window mode: %v", err)
+	}
+	if err := json.Unmarshal([]byte(ctxWinOut), &ctxRes); err != nil || ctxRes.Count != 25 || !ctxRes.Truncated {
+		t.Fatalf("expected 25 truncated window results in 8K mode, got %+v err=%v", ctxRes, err)
+	}
+}
+
+func setupVerbose8KStore(t *testing.T) *store.Store {
+	t.Helper()
+	dir := t.TempDir()
+	var sb strings.Builder
+	payload := strings.Repeat("verbose_detail_token_", 12)
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&sb, "2025-05-01T12:00:%02dZ ERROR worker svc=api req=req-%02d msg=%s\n", i%60, i, payload)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "verbose.log"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write verbose.log: %v", err)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestRollingHistoryCompaction8K(t *testing.T) {
+	st := setupVerbose8KStore(t)
+	budget := config.BudgetForContextWindow(config.SmallContextWindow)
+
+	var requests []llm.ChatRequest
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests = append(requests, req)
+		n := int(turn.Add(1))
+		var resp llm.ChatResponse
+		switch n {
+		case 1:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "query_logs", Arguments: `{"limit":25,"offset":0}`}}},
+			}}}}
+		case 2:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				ToolCalls: []llm.ToolCall{{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: "query_logs", Arguments: `{"limit":25,"offset":15}`}}},
+			}}}}
+		case 3:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				ToolCalls: []llm.ToolCall{{ID: "c3", Type: "function", Function: llm.FunctionCall{Name: "get_log_context", Arguments: `{"file":"verbose.log","line_num":20,"before":10,"after":10}`}}},
+			}}}}
+		default:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				Content: "Observed errors in [verbose.log:1].",
+			}}}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:8b", APIKey: "k", Timeout: 5 * time.Second})
+	ag, err := New(st, client, AgentOptions{MaxTurns: 6, ContextBudget: &budget})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := ag.Ask(context.Background(), "Summarize verbose.log errors")
+	if err != nil {
+		t.Fatalf("Ask failed: %v", err)
+	}
+	if !strings.Contains(res.Answer, "[verbose.log:1]") {
+		t.Fatalf("unexpected answer: %s", res.Answer)
+	}
+	if len(requests) != 4 {
+		t.Fatalf("expected 4 ChatCompletion calls, got %d", len(requests))
+	}
+
+	toolsBytes := estimateToolsBytes(Tools())
+	for i, req := range requests {
+		t.Logf("req %d: total=%d msgs=%d", i+1, estimateInputBytes(req.Messages, toolsBytes), len(req.Messages))
+		for j, m := range req.Messages {
+			t.Logf("  msg[%d] role=%s name=%s len=%d toolCalls=%d", j, m.Role, m.Name, len(m.Content), len(m.ToolCalls))
+		}
+	}
+	for i, req := range requests {
+		if got := estimateInputBytes(req.Messages, toolsBytes); got > budget.MaxInputBytes {
+			t.Errorf("request %d exceeded 8K MaxInputBytes: got %d > %d", i+1, got, budget.MaxInputBytes)
+		}
+	}
+
+	lastMsgs := requests[len(requests)-1].Messages
+	compactedCount := 0
+	intactLatestTool := false
+	for i, m := range lastMsgs {
+		if m.Role != "tool" {
+			continue
+		}
+		if strings.Contains(m.Content, olderToolTruncatedMarker) {
+			compactedCount++
+		} else if i == len(lastMsgs)-1 {
+			intactLatestTool = true
+		}
+	}
+	if compactedCount == 0 {
+		t.Errorf("expected at least one older tool output to be compacted in 8K mode")
+	}
+	if !intactLatestTool {
+		t.Errorf("expected latest tool output in final request to remain intact")
+	}
+}
+
+func TestOldestTurnAtomicEviction(t *testing.T) {
+	st := setupTestStore(t, false)
+	var requests []llm.ChatRequest
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		requests = append(requests, req)
+		n := int(step.Add(1))
+		var resp llm.ChatResponse
+		switch n {
+		case 1:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				ToolCalls: []llm.ToolCall{{ID: "t1", Type: "function", Function: llm.FunctionCall{Name: "get_log_overview", Arguments: `{}`}}},
+			}}}}
+		case 2:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				Content: "Turn 1 answer: " + strings.Repeat("detail ", 120) + "[auth.log:1].",
+			}}}}
+		case 3:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				Content: "Turn 2 answer: brief reply [auth.log:2].",
+			}}}}
+		default:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				Content: "Turn 3 final [auth.log:3].",
+			}}}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	budget := config.BudgetForContextWindow(config.SmallContextWindow)
+	budget.MaxInputBytes = 4200
+
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:8b", APIKey: "k", Timeout: 5 * time.Second})
+	ag, err := New(st, client, AgentOptions{MaxTurns: 4, ContextBudget: &budget})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := ag.Ask(context.Background(), "Turn 1 question?"); err != nil {
+		t.Fatalf("Turn 1 Ask: %v", err)
+	}
+	if _, err := ag.Ask(context.Background(), "Turn 2 question?"); err != nil {
+		t.Fatalf("Turn 2 Ask: %v", err)
+	}
+	if _, err := ag.Ask(context.Background(), "Turn 3 current question?"); err != nil {
+		t.Fatalf("Turn 3 Ask: %v", err)
+	}
+
+	finalReq := requests[len(requests)-1]
+	toolsBytes := estimateToolsBytes(Tools())
+	if got := estimateInputBytes(finalReq.Messages, toolsBytes); got > budget.MaxInputBytes {
+		t.Fatalf("expected final request <= %d bytes after eviction, got %d", budget.MaxInputBytes, got)
+	}
+	if len(finalReq.Messages) < 2 || finalReq.Messages[0].Role != "system" {
+		t.Fatalf("system prompt missing: %+v", finalReq.Messages)
+	}
+	if finalReq.Messages[1].Role != "user" {
+		t.Fatalf("expected oldest remaining non-system message to be role=user (no orphaned assistant/tool), got %q", finalReq.Messages[1].Role)
+	}
+	last := finalReq.Messages[len(finalReq.Messages)-1]
+	if last.Role != "user" || last.Content != "Turn 3 current question?" {
+		t.Fatalf("expected current user turn preserved at tail, got %+v", last)
+	}
+	for idx, m := range finalReq.Messages {
+		if m.Role == "tool" {
+			t.Fatalf("expected Turn 1 tool message to be atomically evicted with Turn 1, found tool at %d", idx)
+		}
+		if m.Role == "user" && m.Content == "Turn 1 question?" {
+			t.Fatalf("expected Turn 1 user message to be evicted")
+		}
+	}
+}
+
+func TestEmptyResponseAndLengthRecovery(t *testing.T) {
+	t.Run("retry_succeeds", func(t *testing.T) {
+		st := setupTestStore(t, false)
+		var step atomic.Int32
+		var reqs []llm.ChatRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req llm.ChatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			reqs = append(reqs, req)
+			n := int(step.Add(1))
+			var resp llm.ChatResponse
+			switch n {
+			case 1:
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+					ToolCalls: []llm.ToolCall{{ID: "t1", Type: "function", Function: llm.FunctionCall{Name: "get_log_overview", Arguments: `{}`}}},
+				}}}}
+			case 2:
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Initial answer [auth.log:1]."}}}}
+			case 3:
+				resp = llm.ChatResponse{Choices: []llm.Choice{{
+					FinishReason: "length",
+					Message:      llm.Message{Role: "assistant", Content: "   "},
+				}}}
+			default:
+				resp = llm.ChatResponse{Choices: []llm.Choice{{
+					FinishReason: "stop",
+					Message:      llm.Message{Role: "assistant", Content: "Recovered answer [auth.log:2]."},
+				}}}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		budget := config.BudgetForContextWindow(config.SmallContextWindow)
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:8b", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 2, ContextBudget: &budget})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := ag.Ask(context.Background(), "First question"); err != nil {
+			t.Fatalf("first Ask: %v", err)
+		}
+		ag.maxTurns = 1
+		res, err := ag.Ask(context.Background(), "Second question")
+		if err != nil {
+			t.Fatalf("expected recovery retry to succeed, got err: %v", err)
+		}
+		if res.Answer != "Recovered answer [auth.log:2]." || res.TurnsUsed != 1 {
+			t.Fatalf("unexpected recovery result: %+v", res)
+		}
+		for _, m := range ag.History() {
+			if m.Role == "assistant" && len(m.ToolCalls) == 0 && strings.TrimSpace(m.Content) == "" {
+				t.Errorf("blank assistant message leaked into agent history")
+			}
+		}
+		lastReq := reqs[len(reqs)-1]
+		for _, m := range lastReq.Messages {
+			if m.Role == "user" && m.Content == "First question" {
+				t.Errorf("expected aggressive compaction to evict prior turn before retry")
+			}
+		}
+	})
+
+	t.Run("retry_fails_clean_rollback", func(t *testing.T) {
+		st := setupTestStore(t, false)
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := int(step.Add(1))
+			var resp llm.ChatResponse
+			if n == 1 {
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Seeded turn [auth.log:1]."}}}}
+			} else {
+				resp = llm.ChatResponse{Choices: []llm.Choice{{
+					FinishReason: "length",
+					Message:      llm.Message{Role: "assistant", Content: ""},
+				}}}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		budget := config.BudgetForContextWindow(config.SmallContextWindow)
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 3, ContextBudget: &budget})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := ag.Ask(context.Background(), "Seed question"); err != nil {
+			t.Fatalf("seed Ask: %v", err)
+		}
+		before := ag.History()
+
+		_, err = ag.Ask(context.Background(), "Failing question")
+		if err == nil {
+			t.Fatalf("expected error when retry also returns empty response")
+		}
+		if !strings.Contains(err.Error(), "finish_reason") || !strings.Contains(err.Error(), "/reset") {
+			t.Errorf("expected actionable error mentioning finish_reason and /reset, got: %v", err)
+		}
+		after := ag.History()
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("expected snapshot rollback to restore exact pre-Ask history:\nbefore=%+v\nafter=%+v", before, after)
+		}
+	})
+}
+
+func TestFallbackToolCallExtraction(t *testing.T) {
+	st := setupTestStore(t, false)
+
+	cases := []struct {
+		name         string
+		firstResp    llm.Message
+		wantToolCall bool
+		wantTools    []string
+		wantArgs     []string
+		wantAnswer   string
+	}{
+		{
+			name:         "single_xml_tool_call",
+			firstResp:    llm.Message{Content: `<tool_call>{"name":"get_log_overview","arguments":{}}</tool_call>`},
+			wantToolCall: true,
+			wantTools:    []string{"get_log_overview"},
+			wantArgs:     []string{`{}`},
+		},
+		{
+			name:         "multiple_xml_tool_calls_with_double_encoded_and_null_args",
+			firstResp:    llm.Message{Content: "<tool_call>{\"name\":\"get_log_overview\",\"arguments\":null}</tool_call>\n<tool_call>{\"name\":\"query_logs\",\"arguments\":\"{\\\"limit\\\":5}\"}</tool_call>"},
+			wantToolCall: true,
+			wantTools:    []string{"get_log_overview", "query_logs"},
+			wantArgs:     []string{`{}`, `{"limit":5}`},
+		},
+		{
+			name:         "tool_calls_prefix_array_with_object_args",
+			firstResp:    llm.Message{Content: `[TOOL_CALLS] [{"name":"query_logs","arguments":{"severities":["ERROR"],"limit":5}}]`},
+			wantToolCall: true,
+			wantTools:    []string{"query_logs"},
+			wantArgs:     []string{`{"limit":5,"severities":["ERROR"]}`},
+		},
+		{
+			name:         "fenced_json_with_parameters",
+			firstResp:    llm.Message{Content: markdownFence + "json\n{\"name\":\"aggregate_logs\",\"parameters\":{\"group_by\":\"severity\"}}\n" + markdownFence},
+			wantToolCall: true,
+			wantTools:    []string{"aggregate_logs"},
+			wantArgs:     []string{`{"group_by":"severity"}`},
+		},
+		{
+			name:         "raw_json_object",
+			firstResp:    llm.Message{Content: `{"name":"get_inferred_schema","arguments":{"category":"canonical"}}`},
+			wantToolCall: true,
+			wantTools:    []string{"get_inferred_schema"},
+			wantArgs:     []string{`{"category":"canonical"}`},
+		},
+		{
+			name:         "native_double_encoded_args",
+			firstResp:    llm.Message{ToolCalls: []llm.ToolCall{{ID: "nat_1", Function: llm.FunctionCall{Name: "query_logs", Arguments: `"{\"limit\":3}"`}}}},
+			wantToolCall: true,
+			wantTools:    []string{"query_logs"},
+			wantArgs:     []string{`{"limit":3}`},
+		},
+		{
+			name:         "ignore_unknown_tool_name",
+			firstResp:    llm.Message{Content: `{"name":"exec_shell","arguments":{"cmd":"ls"}}`},
+			wantToolCall: false,
+			wantAnswer:   `{"name":"exec_shell","arguments":{"cmd":"ls"}}`,
+		},
+		{
+			name:         "ignore_prose_with_json",
+			firstResp:    llm.Message{Content: `Here is the summary {"name":"get_log_overview","status":"ok"} from [auth.log:1].`},
+			wantToolCall: false,
+			wantAnswer:   `Here is the summary {"name":"get_log_overview","status":"ok"} from [auth.log:1].`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var step atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := int(step.Add(1))
+				var resp llm.ChatResponse
+				if n == 1 {
+					resp = llm.ChatResponse{Choices: []llm.Choice{{Message: tc.firstResp}}}
+				} else {
+					resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Done [auth.log:1]."}}}}
+				}
+				_ = json.NewEncoder(w).Encode(resp)
+			}))
+			defer srv.Close()
+
+			client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b", APIKey: "k", Timeout: 5 * time.Second})
+			ag, err := New(st, client, AgentOptions{MaxTurns: 3})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			res, err := ag.Ask(context.Background(), "Run test case")
+			if err != nil {
+				t.Fatalf("Ask: %v", err)
+			}
+			if !tc.wantToolCall {
+				if res.ToolCalls != 0 || res.Answer != tc.wantAnswer {
+					t.Fatalf("expected plain answer %q with 0 tool calls, got %+v", tc.wantAnswer, res)
+				}
+				return
+			}
+			if res.ToolCalls != len(tc.wantTools) {
+				t.Fatalf("expected %d tool calls, got %d (%+v)", len(tc.wantTools), res.ToolCalls, res.ToolTrace)
+			}
+			for i, wantName := range tc.wantTools {
+				if res.ToolTrace[i].Name != wantName {
+					t.Errorf("tool %d name = %q, want %q", i, res.ToolTrace[i].Name, wantName)
+				}
+				if res.ToolTrace[i].Arguments != tc.wantArgs[i] {
+					t.Errorf("tool %d args = %s, want %s", i, res.ToolTrace[i].Arguments, tc.wantArgs[i])
+				}
+				if res.ToolTrace[i].IsError {
+					t.Errorf("tool %d unexpectedly failed: %s", i, res.ToolTrace[i].Output)
+				}
+			}
+		})
 	}
 }
