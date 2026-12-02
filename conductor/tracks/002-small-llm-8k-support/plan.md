@@ -18,11 +18,11 @@ This plan breaks Track 002 (Small LLM & 8K Context Window Support targeting 3Bâ€
 ---
 
 ## Checkpoint 2: Batched 8K-Safe Schema Inference (`internal/schema`)
-- [ ] Update `EnrichWithLLM` in `internal/schema/infer.go` to accept/use `config.ContextBudget` (or batching options):
+- [x] Update `EnrichWithLLM` in `internal/schema/infer.go` to accept/use `config.ContextBudget` (or batching options):
   - Split `DynamicFields` into batches of `budget.SchemaBatchSize` (8 fields per batch in 8K mode).
   - Cap sample log lines to `budget.SchemaSampleLines` and truncate sample lines to `budget.MaxLinePreviewChars`.
   - Use a concise JSON prompt format optimized for 3B/8B instruction-tuned models (like IBM Granite 4.2 8B/3B) and merge partial batch successes cleanly.
-- [ ] Add unit tests in `internal/schema/schema_test.go` verifying multi-batch LLM enrichment for 20+ fields under an 8K budget, prompt size bounds, and partial-batch fallback.
+- [x] Add unit tests in `internal/schema/schema_test.go` verifying multi-batch LLM enrichment for 20+ fields under an 8K budget, prompt size bounds, and partial-batch fallback.
 - **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./internal/schema/... && go test -v -count=1 ./internal/schema/...`
 
 ---
