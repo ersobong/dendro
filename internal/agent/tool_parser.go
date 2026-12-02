@@ -24,6 +24,48 @@ func isRegisteredTool(name string) bool {
 	return ok
 }
 
+// asciiIndexFold returns the byte index of the first ASCII case-insensitive match
+// of lowerTarget in s, or -1 if not found. lowerTarget must be pure ASCII lowercase.
+// Comparing byte-by-byte avoids Unicode ToLower byte-length changes (e.g. U+0130, U+212A).
+func asciiIndexFold(s, lowerTarget string) int {
+	n := len(lowerTarget)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerTarget[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func asciiHasPrefixFold(s, lowerPrefix string) bool {
+	return len(s) >= len(lowerPrefix) && asciiIndexFold(s[:len(lowerPrefix)], lowerPrefix) == 0
+}
+
+func hasTruncatedToolCallPrefix(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	return asciiIndexFold(trimmed, "<tool_call>") >= 0 || asciiHasPrefixFold(trimmed, "[tool_calls]")
+}
+
 func stripMarkdownFence(s string) string {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, markdownFence) {
@@ -82,7 +124,7 @@ func normalizeAnyArguments(v any) string {
 	return normalizeToolArguments(string(b))
 }
 
-// extractAndNormalizeToolCalls normalizes native tool-call arguments or extracts
+// extractAndNormalizeToolCalls normalizes native tool-call arguments/IDs or extracts
 // fallback tool calls from msg.Content when native tool_calls is empty.
 func extractAndNormalizeToolCalls(msg *llm.Message) {
 	if msg == nil {
@@ -90,6 +132,9 @@ func extractAndNormalizeToolCalls(msg *llm.Message) {
 	}
 	if len(msg.ToolCalls) > 0 {
 		for i := range msg.ToolCalls {
+			if strings.TrimSpace(msg.ToolCalls[i].ID) == "" {
+				msg.ToolCalls[i].ID = fmt.Sprintf("native_call_%d", i+1)
+			}
 			if strings.TrimSpace(msg.ToolCalls[i].Type) == "" {
 				msg.ToolCalls[i].Type = "function"
 			}
@@ -114,17 +159,16 @@ func parseFallbackToolCalls(content string) ([]llm.ToolCall, error) {
 		return nil, nil
 	}
 
-	// 1. <tool_call>...</tool_call> blocks (single or multiple).
+	// 1. <tool_call>...</tool_call> blocks (single or multiple), using ASCII-safe byte indexing.
 	rest := trimmed
-	lower := strings.ToLower(rest)
 	var calls []llm.ToolCall
 	for {
-		startIdx := strings.Index(lower, "<tool_call>")
+		startIdx := asciiIndexFold(rest, "<tool_call>")
 		if startIdx == -1 {
 			break
 		}
 		afterOpen := startIdx + len("<tool_call>")
-		relEnd := strings.Index(lower[afterOpen:], "</tool_call>")
+		relEnd := asciiIndexFold(rest[afterOpen:], "</tool_call>")
 		if relEnd == -1 {
 			break
 		}
@@ -134,7 +178,6 @@ func parseFallbackToolCalls(content string) ([]llm.ToolCall, error) {
 			calls = append(calls, subCalls...)
 		}
 		rest = rest[endIdx+len("</tool_call>"):]
-		lower = strings.ToLower(rest)
 	}
 	if len(calls) > 0 {
 		assignFallbackIDs(calls)
@@ -142,7 +185,7 @@ func parseFallbackToolCalls(content string) ([]llm.ToolCall, error) {
 	}
 
 	// 2. [TOOL_CALLS] prefix (JSON array or object).
-	if strings.HasPrefix(strings.ToUpper(trimmed), "[TOOL_CALLS]") {
+	if asciiHasPrefixFold(trimmed, "[tool_calls]") {
 		jsonPart := stripMarkdownFence(trimmed[len("[TOOL_CALLS]"):])
 		if subCalls, err := parseJSONToToolCalls(jsonPart); err == nil && len(subCalls) > 0 {
 			assignFallbackIDs(subCalls)
@@ -200,9 +243,9 @@ func parseJSONToToolCalls(jsonStr string) ([]llm.ToolCall, error) {
 		if !ok {
 			return nil, fmt.Errorf("tool call item %d is not an object", idx)
 		}
-		name, args := extractToolObject(m)
-		if name == "" || !isRegisteredTool(name) {
-			return nil, fmt.Errorf("unregistered or missing tool name %q at index %d", name, idx)
+		name, args, validShape := extractToolObject(m)
+		if !validShape || name == "" || !isRegisteredTool(name) {
+			return nil, fmt.Errorf("unregistered or invalid tool call %q at index %d", name, idx)
 		}
 		calls = append(calls, llm.ToolCall{
 			Type: "function",
@@ -215,21 +258,30 @@ func parseJSONToToolCalls(jsonStr string) ([]llm.ToolCall, error) {
 	return calls, nil
 }
 
-func extractToolObject(m map[string]any) (string, any) {
+func extractToolObject(m map[string]any) (string, any, bool) {
 	if t, _ := m["type"].(string); t == "function" {
 		if fn, ok := m["function"].(map[string]any); ok {
 			name, _ := fn["name"].(string)
 			args, hasArgs := fn["arguments"]
 			if !hasArgs {
-				args = fn["parameters"]
+				args, hasArgs = fn["parameters"]
 			}
-			return strings.TrimSpace(name), args
+			if !hasArgs && len(fn) != 1 {
+				return "", nil, false
+			}
+			return strings.TrimSpace(name), args, true
 		}
 	}
-	name, _ := m["name"].(string)
+	name, hasName := m["name"].(string)
+	if !hasName {
+		return "", nil, false
+	}
 	args, hasArgs := m["arguments"]
 	if !hasArgs {
-		args = m["parameters"]
+		args, hasArgs = m["parameters"]
 	}
-	return strings.TrimSpace(name), args
+	if !hasArgs && len(m) != 1 {
+		return "", nil, false
+	}
+	return strings.TrimSpace(name), args, true
 }

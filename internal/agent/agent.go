@@ -261,7 +261,8 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 			extractAndNormalizeToolCalls(&msg)
 
 			emptyContent := strings.TrimSpace(msg.Content) == ""
-			if len(msg.ToolCalls) == 0 && (emptyContent || (strings.EqualFold(choice.FinishReason, "length") && emptyContent)) {
+			truncatedToolPayload := strings.EqualFold(choice.FinishReason, "length") && hasTruncatedToolCallPrefix(msg.Content)
+			if len(msg.ToolCalls) == 0 && (emptyContent || truncatedToolPayload) {
 				if !retriedEmpty {
 					retriedEmpty = true
 					a.compactHistoryAggressive(toolsBytes)

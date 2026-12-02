@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -322,5 +325,67 @@ func TestErrorCases(t *testing.T) {
 	}
 	if strings.TrimSpace(out) != Version {
 		t.Fatalf("--version output incorrect: %s", out)
+	}
+}
+
+func TestAskContextWindow8192Propagation(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&sb, "2026-11-27T18:15:%02dZ INFO app line %d\n", i, i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.log"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write app.log: %v", err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req llm.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		turn := int(calls.Add(1))
+		var resp llm.ChatResponse
+		if turn == 1 {
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				ToolCalls: []llm.ToolCall{{ID: "tc1", Type: "function", Function: llm.FunctionCall{Name: "query_logs", Arguments: `{}`}}},
+			}}}}
+		} else {
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				Content: "Found 15 lines [app.log:1].",
+			}}}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	args := []string{"ask", dir, "List logs", "--context-window", "8192", "--json", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, nil)
+	if err != nil {
+		t.Fatalf("cli.Run returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	var res agent.AnswerResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal AnswerResult: %v", err)
+	}
+	if len(res.ToolTrace) != 1 {
+		t.Fatalf("expected 1 tool trace entry, got %d", len(res.ToolTrace))
+	}
+	var qOut struct {
+		TotalMatches  int  `json:"total_matches"`
+		ReturnedCount int  `json:"returned_count"`
+		Limit         int  `json:"limit"`
+		HasMore       bool `json:"has_more"`
+	}
+	if err := json.Unmarshal([]byte(res.ToolTrace[0].Output), &qOut); err != nil {
+		t.Fatalf("unmarshal tool output: %v", err)
+	}
+	if qOut.TotalMatches != 20 || qOut.Limit != 15 || qOut.ReturnedCount != 15 || !qOut.HasMore {
+		t.Fatalf("expected 8K query_logs budget (limit=15, returned=15, has_more=true), got %+v", qOut)
 	}
 }

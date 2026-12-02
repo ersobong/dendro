@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	// "reflect"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1124,4 +1123,166 @@ func TestFallbackToolCallExtraction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompactionAndTruncationEdgeCases(t *testing.T) {
+	// Short tool outputs must never be expanded by compactToolOutput.
+	for _, short := range []string{"{}", "ok", `{"count":0}`} {
+		if got := compactToolOutput("query_logs", short); got != short {
+			t.Errorf("compactToolOutput(%q) expanded to %q", short, got)
+		}
+	}
+
+	// Non-positive maxBytes must return "".
+	for _, n := range []int{0, -1, -100} {
+		if got := truncateToMaxBytes("hello world", n, currentToolTruncatedMarker); got != "" {
+			t.Errorf("truncateToMaxBytes(..., %d) = %q, want empty", n, got)
+		}
+	}
+
+	// 0 < maxBytes <= len(marker) must truncate s cleanly on UTF-8 boundaries without chopping marker.
+	gotSmall := truncateToMaxBytes("hello world", 5, currentToolTruncatedMarker)
+	if gotSmall != "hello" || strings.Contains(gotSmall, "[truncated") {
+		t.Errorf("truncateToMaxBytes(..., 5) = %q, want %q", gotSmall, "hello")
+	}
+
+	// Multi-byte UTF-8 rune larger than maxBytes returns "".
+	if got := truncateToMaxBytes("ééé", 1, currentToolTruncatedMarker); got != "" {
+		t.Errorf("truncateToMaxBytes(ééé, 1) = %q, want empty", got)
+	}
+
+	// Multi-byte UTF-8 boundary truncation preserves valid UTF-8 and stays <= maxBytes.
+	gotUTF8 := truncateToMaxBytes("aéédef", 4, currentToolTruncatedMarker)
+	if gotUTF8 != "aé" || !utf8.ValidString(gotUTF8) || len(gotUTF8) > 4 {
+		t.Errorf("truncateToMaxBytes(aébcdef, 4) = %q (len=%d valid=%v), want %q", gotUTF8, len(gotUTF8), utf8.ValidString(gotUTF8), "aé")
+	}
+}
+
+func TestLengthTruncatedToolCallRecovery(t *testing.T) {
+	st := setupTestStore(t, false)
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(step.Add(1))
+		var resp llm.ChatResponse
+		switch n {
+		case 1:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "First reply [auth.log:1]."}}}}
+		case 2:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{
+				FinishReason: "length",
+				Message:      llm.Message{Role: "assistant", Content: `<tool_call>{"name":"query_logs"`},
+			}}}
+		default:
+			resp = llm.ChatResponse{Choices: []llm.Choice{{
+				FinishReason: "stop",
+				Message:      llm.Message{Role: "assistant", Content: "Recovered after truncated tool call [auth.log:2]."},
+			}}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	budget := config.BudgetForContextWindow(config.SmallContextWindow)
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b", APIKey: "k", Timeout: 5 * time.Second})
+	ag, err := New(st, client, AgentOptions{MaxTurns: 2, ContextBudget: &budget})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := ag.Ask(context.Background(), "Seed"); err != nil {
+		t.Fatalf("seed Ask: %v", err)
+	}
+	ag.maxTurns = 1
+	res, err := ag.Ask(context.Background(), "Follow-up")
+	if err != nil {
+		t.Fatalf("expected truncated tool call retry to succeed, got: %v", err)
+	}
+	if res.Answer != "Recovered after truncated tool call [auth.log:2]." || res.TurnsUsed != 1 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestUnicodePrefixAndToolObjectValidation(t *testing.T) {
+	st := setupTestStore(t, false)
+
+	t.Run("unicode_prefix_before_xml_tool_call", func(t *testing.T) {
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := int(step.Add(1))
+			var resp llm.ChatResponse
+			if n == 1 {
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+					Content: "İK <tool_call>{\"name\":\"query_logs\",\"arguments\":{\"limit\":5}}</tool_call>",
+				}}}}
+			} else {
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Done [auth.log:1]."}}}}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 3})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := ag.Ask(context.Background(), "Run unicode test")
+		if err != nil {
+			t.Fatalf("Ask: %v", err)
+		}
+		if res.ToolCalls != 1 || res.ToolTrace[0].Name != "query_logs" || res.ToolTrace[0].Arguments != `{"limit":5}` {
+			t.Fatalf("unexpected tool trace: %+v", res.ToolTrace)
+		}
+	})
+
+	t.Run("ignore_json_with_registered_name_and_unrelated_keys", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+				Content: `{"name":"query_logs","status":"ok"}`,
+			}}}})
+		}))
+		defer srv.Close()
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 3})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := ag.Ask(context.Background(), "Run unrelated json test")
+		if err != nil {
+			t.Fatalf("Ask: %v", err)
+		}
+		if res.ToolCalls != 0 || res.Answer != `{"name":"query_logs","status":"ok"}` {
+			t.Fatalf("expected plain text answer with 0 tool calls, got %+v", res)
+		}
+	})
+
+	t.Run("native_empty_id_gets_synthetic_id", func(t *testing.T) {
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := int(step.Add(1))
+			var resp llm.ChatResponse
+			if n == 1 {
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+					ToolCalls: []llm.ToolCall{{ID: "", Function: llm.FunctionCall{Name: "get_log_overview", Arguments: ""}}},
+				}}}}
+			} else {
+				resp = llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{Content: "Done [auth.log:1]."}}}}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 3})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := ag.Ask(context.Background(), "Run empty id test")
+		if err != nil {
+			t.Fatalf("Ask: %v", err)
+		}
+		if res.ToolCalls != 1 || res.ToolTrace[0].ToolCallID != "native_call_1" {
+			t.Fatalf("expected ToolCallID=native_call_1, got %+v", res.ToolTrace)
+		}
+	})
 }

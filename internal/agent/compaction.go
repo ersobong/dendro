@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"dendro/internal/llm"
 )
@@ -56,39 +55,47 @@ func compactToolOutput(toolName, content string) string {
 	}
 	singleLine := strings.Join(strings.Fields(content), " ")
 	snippet := truncateRunes(singleLine, toolSnippetMaxRunes)
-	return fmt.Sprintf("Tool %s (%d bytes): %s\n%s", name, len(content), snippet, olderToolTruncatedMarker)
+	compacted := fmt.Sprintf("Tool %s (%d bytes): %s\n%s", name, len(content), snippet, olderToolTruncatedMarker)
+	if len(compacted) >= len(content) {
+		return content
+	}
+	return compacted
 }
 
-func truncateToMaxBytes(s string, maxBytes int, marker string) string {
+func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 {
-		return marker
+		return ""
 	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	suffix := "\n" + marker
-	if maxBytes <= len(suffix) {
-		if len(marker) <= maxBytes {
-			return marker
-		}
-		return marker[:maxBytes]
-	}
-	budget := maxBytes - len(suffix)
 	cut := 0
 	for i := range s {
-		if i > budget {
+		if i > maxBytes {
 			break
 		}
 		cut = i
 	}
-	if cut == 0 && budget > 0 {
-		// Handle case where first rune fits or doesn't fit.
-		_, size := utf8.DecodeRuneInString(s)
-		if size <= budget {
-			cut = size
-		}
+	return s[:cut]
+}
+
+func truncateToMaxBytes(s string, maxBytes int, marker string) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	return strings.TrimRight(s[:cut], " \t\r\n") + suffix
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= len(marker) {
+		return truncateUTF8Bytes(s, maxBytes)
+	}
+	suffix := "\n" + marker
+	if maxBytes <= len(suffix) {
+		return marker
+	}
+	budget := maxBytes - len(suffix)
+	prefix := strings.TrimRight(truncateUTF8Bytes(s, budget), " \t\r\n")
+	return prefix + suffix
 }
 
 func findCurrentUserIndex(messages []llm.Message) int {
