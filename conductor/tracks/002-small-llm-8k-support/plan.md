@@ -27,10 +27,11 @@ This plan breaks Track 002 (Small LLM & 8K Context Window Support targeting 3Bâ€
 
 ---
 
-## Checkpoint 3: 8K Rolling History Compaction & Resilient 3B/8B Tool-Call Parsing (`internal/agent`, `internal/llm`)
+## Checkpoint 3: 8K Rolling History Compaction, Empty-Response Recovery & Resilient 3B/8B Tool-Call Parsing (`internal/agent`, `internal/llm`)
 - [ ] Implement compact, flat JSON tool schemas (< 800 tokens total across all 5 tools) in `internal/agent/tools.go` and scale `query_logs` / `get_log_context` limits and line truncation using `config.ContextBudget`.
-- [ ] Implement rolling message history compaction in `internal/agent/agent.go` so multi-turn conversations automatically summarize/truncate older `role: "tool"` payloads before exceeding `budget.MaxInputBytes` in an 8K context window.
+- [ ] Implement rolling message history compaction and oldest-turn eviction in `internal/agent/agent.go` so multi-turn conversations automatically summarize/truncate older `role: "tool"` payloads and drop oldest completed Q&A turns before exceeding `budget.MaxInputBytes` in an 8K context window.
+- [ ] Implement empty-response & `finish_reason: "length"` recovery in `internal/agent/agent.go`: never append blank assistant replies to history; automatically run aggressive history compaction and retry once on empty/length-truncated output, rolling back cleanly with an actionable error if the retry also returns empty.
 - [ ] Implement fallback tool-call extraction in `internal/agent` / `internal/llm` so tool calls emitted in `message.content` (`<tool_call>...</tool_call>`, `[TOOL_CALLS]`, or fenced/raw JSON objects matching a registered tool) by 3B/8B models are transparently converted and executed.
 - [ ] Update `README.md` and `conductor/product.md` / `conductor/tech-stack.md` to document small-model (8K / Granite 4.2 8B & 3B) support and `--context-window`.
-- [ ] Add unit tests in `internal/agent/agent_test.go` verifying 8K history compaction across multi-turn investigations and fallback tool-call parsing for 3B/8B model outputs.
+- [ ] Add unit tests in `internal/agent/agent_test.go` verifying 8K history compaction, oldest-turn eviction, empty-response auto-compact retry + rollback, and fallback tool-call parsing for 3B/8B model outputs.
 - **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && go test -v -count=1 ./...`

@@ -59,12 +59,18 @@ While larger local models (e.g., 20B+ with 64K token windows) can ingest wide to
   - In 8K mode, use a concise system prompt and compact field representation (omitting verbose decorative prose) so 3B and 8B models consistently return valid JSON without hitting output token truncation.
   - Retain deterministic baseline guesses for any batch or field that fails to parse, so partial batch success still enriches the report.
 
-### FR-3: 8K-Safe Agent Context Management & Rolling History Pruning (`internal/agent`)
+### FR-3: 8K-Safe Agent Context Management, Rolling Pruning & Empty-Response Recovery (`internal/agent`)
 - **Compact Tool Schemas**:
   - Keep the 5 tool definitions (`get_log_overview`, `get_inferred_schema`, `query_logs`, `aggregate_logs`, `get_log_context`) flat and concise (< 800 tokens total across all 5 tool definitions) so 3B/8B models do not waste context or get confused by deeply nested JSON Schema parameters.
-- **Rolling Tool-Output Compression / Pruning**:
+- **Rolling Tool-Output Compression & Oldest-Turn Eviction**:
   - Track estimated input token/byte usage across `messages` before every `ChatCompletion` call.
-  - When total message size approaches `budget.MaxInputBytes` (e.g., on Turn 3+ of an investigation in 8K mode), automatically compact older `role: "tool"` messages (replacing old raw log dumps from earlier turns with a 1–2 line summary header + `[truncated older tool output to fit 8K context window; re-query if needed]`) while keeping the system prompt, user question, and most recent tool outputs intact.
+  - When total message size approaches `budget.MaxInputBytes` (e.g., on Turn 3+ of an investigation in 8K mode):
+    1. Automatically compact older `role: "tool"` messages (replacing old raw log dumps from earlier turns with a 1–2 line summary header + `[truncated older tool output to fit context window; re-query if needed]`) while keeping the system prompt, user question, and most recent tool outputs intact.
+    2. If compacted history still exceeds `budget.MaxInputBytes`, evict the oldest completed `(user -> assistant)` exchange pairs while retaining the system prompt and current turn.
+- **Empty-Response & Length-Truncation Guardrail (Auto-Compact Retry + Rollback)**:
+  - Never accept a blank `choice.Content` (with no `tool_calls`) as a valid final answer and never append a blank assistant message into `a.messages`.
+  - If a provider returns empty `content` (with no `tool_calls`) or `finish_reason == "length"` with blank/unusable output, automatically trigger an aggressive history compaction (compacting all prior tool outputs and evicting older completed turns) and retry the request once.
+  - If the retry still produces an empty response, roll back the turn's messages cleanly and return an actionable error (e.g., advising `/reset` or verifying `--context-window`) rather than printing a blank reply or poisoning the session history.
 
 ### FR-4: Resilient Tool-Call Extraction for 3B/8B Models (`internal/llm`, `internal/agent`)
 - Smaller models (3B/8B, including Granite variants under certain quantization/template configurations) sometimes emit tool invocations inside `message.content` (e.g., as a JSON object `{"name": "query_logs", "arguments": {...}}`, `[TOOL_CALLS] [...]`, or `<tool_call>...</tool_call>` blocks) instead of populating OpenAI's top-level `message.tool_calls` array.
@@ -79,6 +85,6 @@ While larger local models (e.g., 20B+ with 64K token windows) can ingest wide to
    - `config.Load` supports manual configuration via `--context-window`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`, and `.dendro.json` `"context_window"`.
    - When not manually configured, `internal/llm` auto-detects the model's supported context window from provider metadata (`GET /v1/models` fields `max_model_len`, `context_length`, `context_window`, `n_ctx`, plus `/props` and `/api/show` probes), falling back to `8192` for `granite4.2:8b` / `granite4.2:3b` (and `65536` default) when provider metadata is unavailable.
 2. **8K Schema Batching**: Unit tests verify that `EnrichWithLLM` batches 20+ dynamic fields into multiple small requests when configured for an `8192` context window, keeping every request prompt under the 8K budget.
-3. **8K Rolling Context Pruning**: Unit tests verify that a multi-turn agent investigation with large tool outputs automatically compacts older tool outputs so no `ChatCompletion` request exceeds the 8K input budget.
+3. **8K Rolling Context Pruning & Empty-Response Recovery**: Unit tests verify that a multi-turn agent investigation with large tool outputs automatically compacts older tool outputs and evicts oldest completed turns so no `ChatCompletion` request exceeds the 8K input budget, and that an empty response (or `finish_reason: "length"` with blank content) triggers an automatic compact-and-retry (or clean rollback + error without polluting history).
 4. **3B/8B Fallback Tool-Call Parsing**: Unit tests verify that tool calls emitted inside `message.content` (`<tool_call>...</tool_call>`, `[TOOL_CALLS]`, or raw JSON tool objects) are parsed and executed identically to native `message.tool_calls`.
 5. **Clean Formatting & Tests**: `test -z "$(gofmt -s -l .)"`, `go vet ./...`, and `go test -v -count=1 ./...` pass with 0 errors.
