@@ -17,6 +17,7 @@ func clearProviderEnv(t *testing.T) {
 		"DENDRO_MODEL", "OPENAI_MODEL",
 		"DENDRO_API_KEY", "OPENAI_API_KEY",
 		"DENDRO_TIMEOUT_SECONDS", "DENDRO_MAX_TURNS",
+		"DENDRO_CONTEXT_WINDOW", "OPENAI_CONTEXT_WINDOW",
 	} {
 		t.Setenv(k, "")
 	}
@@ -48,6 +49,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.NoLLM || cfg.JSONOutput {
 		t.Errorf("expected NoLLM and JSONOutput to be false by default")
 	}
+	if cfg.ContextWindow != 0 || cfg.ContextWindowSource != "" {
+		t.Errorf("expected ContextWindow 0 and empty source by default, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
+	}
 }
 
 func TestConfigFileDiscoveryAndPrecedence(t *testing.T) {
@@ -78,12 +82,12 @@ func TestConfigFileDiscoveryAndPrecedence(t *testing.T) {
 	workDir := t.TempDir()
 	localCfgPath := filepath.Join(workDir, ".dendro.json")
 	content := `{
-		"base_url": "http://example.com/api/",
-		"model": "test-model",
-		"api_key": "test-key",
-		"timeout_seconds": 60,
-		"max_turns": 5
-	}`
+        "base_url": "http://example.com/api/",
+        "model": "test-model",
+        "api_key": "test-key",
+        "timeout_seconds": 60,
+        "max_turns": 5
+    }`
 	if err := os.WriteFile(localCfgPath, []byte(content), 0644); err != nil {
 		t.Fatalf("failed to write local config file: %v", err)
 	}
@@ -279,5 +283,308 @@ func TestAPIKeyRedaction(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "super-secret-token") {
 		t.Errorf("json.Marshal leaked APIKey: %s", string(raw))
+	}
+}
+
+// Additional tests for context window handling
+func TestContextWindowHandling(t *testing.T) {
+	clearProviderEnv(t)
+	workDir := t.TempDir()
+
+	// Config file context_window
+	cfgFilePath := filepath.Join(workDir, ".dendro.json")
+	if err := os.WriteFile(cfgFilePath, []byte(`{"context_window":20000}`), 0644); err != nil {
+		t.Fatalf("write config file failed: %v", err)
+	}
+	cfg, err := LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir failed: %v", err)
+	}
+	if cfg.ContextWindow != 20000 || cfg.ContextWindowSource != "config_file" {
+		t.Errorf("expected config_file context_window 20000, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
+	}
+
+	// Env fallback
+	clearProviderEnv(t)
+	t.Setenv("DENDRO_CONTEXT_WINDOW", "30000")
+	cfg, err = LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir failed: %v", err)
+	}
+	if cfg.ContextWindow != 30000 || cfg.ContextWindowSource != "env" {
+		t.Errorf("expected env context_window 30000, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
+	}
+
+	// Flag precedence
+	clearProviderEnv(t)
+	t.Setenv("DENDRO_CONTEXT_WINDOW", "30000")
+	cfg, err = LoadFromDir(workDir, FlagOverrides{ContextWindow: 40000})
+	if err != nil {
+		t.Fatalf("LoadFromDir failed: %v", err)
+	}
+	if cfg.ContextWindow != 40000 || cfg.ContextWindowSource != "flag" {
+		t.Errorf("expected flag context_window 40000, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
+	}
+
+	// Validation errors
+	// Config file <0
+	cfgFilePath = filepath.Join(workDir, ".dendro.json")
+	if err := os.WriteFile(cfgFilePath, []byte(`{"context_window":-5}`), 0644); err != nil {
+		t.Fatalf("write config file failed: %v", err)
+	}
+	if _, err := LoadFromDir(workDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for negative context_window in config file")
+	}
+	// Config file >0 && <1024
+	if err := os.WriteFile(cfgFilePath, []byte(`{"context_window":512}`), 0644); err != nil {
+		t.Fatalf("write config file failed: %v", err)
+	}
+	if _, err := LoadFromDir(workDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for small context_window in config file")
+	}
+
+	// Env invalid values
+	clearProviderEnv(t)
+	t.Setenv("DENDRO_CONTEXT_WINDOW", "abc")
+	if _, err := LoadFromDir(workDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for non-integer DENDRO_CONTEXT_WINDOW")
+	}
+	t.Setenv("DENDRO_CONTEXT_WINDOW", "-5")
+	if _, err := LoadFromDir(workDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for negative DENDRO_CONTEXT_WINDOW")
+	}
+	t.Setenv("DENDRO_CONTEXT_WINDOW", "512")
+	if _, err := LoadFromDir(workDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for small DENDRO_CONTEXT_WINDOW")
+	}
+
+	// Flag invalid values
+	clearProviderEnv(t)
+	if _, err := LoadFromDir(workDir, FlagOverrides{ContextWindow: -1}); err == nil {
+		t.Fatal("expected error for negative flag context_window")
+	}
+	if _, err := LoadFromDir(workDir, FlagOverrides{ContextWindow: 512}); err == nil {
+		t.Fatal("expected error for small flag context_window")
+	}
+}
+
+// TestContextWindowOpenAIFallbackFlagAndLogging verifies environment fallback, flag precedence, and logging.
+func TestContextWindowOpenAIFallbackFlagAndLogging(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+
+	// 1. OPENAI_CONTEXT_WINDOW fallback when DENDRO_CONTEXT_WINDOW unset
+	t.Setenv("OPENAI_CONTEXT_WINDOW", "16384")
+	cfg, err := LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.ContextWindow != 16384 {
+		t.Errorf("expected ContextWindow 16384 from OPENAI_CONTEXT_WINDOW, got %d", cfg.ContextWindow)
+	}
+
+	// 2. DENDRO_CONTEXT_WINDOW overrides OPENAI_CONTEXT_WINDOW
+	t.Setenv("DENDRO_CONTEXT_WINDOW", "32768")
+	cfg, err = LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.ContextWindow != 32768 {
+		t.Errorf("expected ContextWindow 32768 from DENDRO_CONTEXT_WINDOW, got %d", cfg.ContextWindow)
+	}
+
+	// 3. Flag precedence via BindFlags and fs.Parse
+	clearProviderEnv(t)
+	var opts FlagOverrides
+	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
+	BindFlags(fs, &opts)
+	if err := fs.Parse([]string{"--context-window", "24576"}); err != nil {
+		t.Fatalf("flag parse failed: %v", err)
+	}
+	cfg, err = LoadFromDir(workDir, opts)
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.ContextWindow != 24576 || cfg.ContextWindowSource != "flag" {
+		t.Errorf("expected ContextWindow 24576 and source flag, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
+	}
+	if !strings.Contains(cfg.String(), "ContextWindow=24576") {
+		t.Errorf("cfg.String() missing ContextWindow=24576: %s", cfg.String())
+	}
+	if !strings.Contains(cfg.LogValue().String(), "context_window=24576") {
+		t.Errorf("cfg.LogValue() missing context_window=24576: %s", cfg.LogValue().String())
+	}
+
+	// 4. Defaults: unset env and flag
+	clearProviderEnv(t)
+	cfg, err = LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir returned error: %v", err)
+	}
+	if cfg.ContextWindow != 0 || cfg.ContextWindowSource != "" {
+		t.Errorf("expected default ContextWindow 0 and empty source, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
+	}
+}
+
+func TestDefaultContextWindowForModel(t *testing.T) {
+	tests := []struct {
+		model  string
+		tokens int
+		source string
+	}{
+		{"granite4.2:8b", 8192, "model_heuristic"},
+		{"granite4.2:3b", 8192, "model_heuristic"},
+		{"phi-3-mini", 8192, "model_heuristic"},
+		{"llama3:8b", 8192, "model_heuristic"},
+		{"qwen2.5:3b", 8192, "model_heuristic"},
+		{"mistral:7b", 8192, "model_heuristic"},
+		{"gemini-4-pro", 65536, "default"},
+		{"ggml-org/gpt-oss-20b-GGUF:mxfp4", 65536, "default"},
+	}
+	for _, tt := range tests {
+		tokens, src := DefaultContextWindowForModel(tt.model)
+		if tokens != tt.tokens || src != tt.source {
+			t.Errorf("DefaultContextWindowForModel(%q) = (%d,%q), want (%d,%q)", tt.model, tokens, src, tt.tokens, tt.source)
+		}
+	}
+}
+
+func TestEffectiveContextWindow(t *testing.T) {
+	// Manual override with source
+	cfg := Config{ContextWindow: 12345, ContextWindowSource: "manual"}
+	tokens, src := cfg.EffectiveContextWindow()
+	if tokens != 12345 || src != "manual" {
+		t.Errorf("EffectiveContextWindow manual override wrong: (%d,%q)", tokens, src)
+	}
+	// Manual override without source
+	cfg = Config{ContextWindow: 12345}
+	tokens, src = cfg.EffectiveContextWindow()
+	if tokens != 12345 || src != "manual" {
+		t.Errorf("EffectiveContextWindow manual without source wrong: (%d,%q)\n", tokens, src)
+	}
+	// Unset -> default heuristic
+	cfg = Config{ContextWindow: 0, Model: "granite4.2:8b"}
+	tokens, src = cfg.EffectiveContextWindow()
+	if tokens != 8192 || src != "model_heuristic" {
+		t.Errorf("EffectiveContextWindow default heuristic wrong: (%d,%q)", tokens, src)
+	}
+}
+
+func TestBudgetForContextWindow(t *testing.T) {
+	// 8192
+	b := BudgetForContextWindow(8192)
+	if b.ContextWindow != 8192 || b.ReserveOutputTokens != 2048 || b.MaxInputBytes != 18432 || b.SchemaBatchSize != 8 || b.SchemaSampleLines != 3 || b.SchemaSampleChars != 180 || b.QueryDefaultLimit != 15 || b.QueryMaxLimit != 25 || b.ContextMaxLines != 10 || b.ContextMaxWindowResults != 25 || b.MaxLinePreviewRunes != 200 {
+		t.Errorf("BudgetForContextWindow(8192) incorrect: %+v", b)
+	}
+	// 16384
+	b = BudgetForContextWindow(16384)
+	if b.ContextWindow != 16384 || b.ReserveOutputTokens != 2048 || b.MaxInputBytes != 43008 || b.SchemaBatchSize != 16 || b.SchemaSampleLines != 5 || b.SchemaSampleChars != 300 || b.QueryDefaultLimit != 30 || b.QueryMaxLimit != 50 || b.ContextMaxLines != 15 || b.ContextMaxWindowResults != 35 || b.MaxLinePreviewRunes != 350 {
+		t.Errorf("BudgetForContextWindow(16384) incorrect: %+v", b)
+	}
+	// 65536
+	b = BudgetForContextWindow(65536)
+	if b.ContextWindow != 65536 || b.ReserveOutputTokens != 2048 || b.MaxInputBytes != 190464 || b.SchemaBatchSize != 30 || b.SchemaSampleLines != 8 || b.SchemaSampleChars != 400 || b.QueryDefaultLimit != 50 || b.QueryMaxLimit != 100 || b.ContextMaxLines != 25 || b.ContextMaxWindowResults != 50 || b.MaxLinePreviewRunes != 500 {
+		t.Errorf("BudgetForContextWindow(65536) incorrect: %+v", b)
+	}
+	// 0 -> defaults to 65536
+	b = BudgetForContextWindow(0)
+	if b.ContextWindow != 65536 {
+		t.Errorf("BudgetForContextWindow(0) should default to 65536, got %d", b.ContextWindow)
+	}
+	// 512 -> clamps to 1024
+	b = BudgetForContextWindow(512)
+	if b.ContextWindow != 1024 {
+		t.Errorf("BudgetForContextWindow(512) should clamp to 1024, got %d", b.ContextWindow)
+	}
+}
+
+func TestConfigBudget(t *testing.T) {
+	cfg := Config{ContextWindow: 0, Model: "granite4.2:8b"}
+	b := cfg.Budget()
+	if b.ContextWindow != 8192 {
+		t.Errorf("Config.Budget() expected 8192, got %d", b.ContextWindow)
+	}
+}
+
+func TestContextWindowBoundariesAndPhiHeuristic(t *testing.T) {
+	// MinContextWindow boundary: 1023 fails, 1024 succeeds across config_file, env, flag.
+	for _, tc := range []struct {
+		name string
+		cw   int
+		ok   bool
+	}{
+		{"below_min_1023", 1023, false},
+		{"at_min_1024", 1024, true},
+	} {
+		t.Run("json_"+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			dir := t.TempDir()
+			_ = os.WriteFile(filepath.Join(dir, ".dendro.json"), []byte(strings.ReplaceAll(`{"context_window":CW}`, "CW", func() string {
+				if tc.cw == 1023 {
+					return "1023"
+				}
+				return "1024"
+			}())), 0644)
+			cfg, err := LoadFromDir(dir, FlagOverrides{})
+			if tc.ok && (err != nil || cfg.ContextWindow != 1024 || cfg.ContextWindowSource != "config_file") {
+				t.Fatalf("expected 1024 ok, got cfg=%+v err=%v", cfg, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error for json context_window 1023")
+			}
+		})
+
+		t.Run("env_"+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			if tc.cw == 1023 {
+				t.Setenv("DENDRO_CONTEXT_WINDOW", "1023")
+			} else {
+				t.Setenv("DENDRO_CONTEXT_WINDOW", "1024")
+			}
+			cfg, err := LoadFromDir(t.TempDir(), FlagOverrides{})
+			if tc.ok && (err != nil || cfg.ContextWindow != 1024 || cfg.ContextWindowSource != "env") {
+				t.Fatalf("expected 1024 ok, got cfg=%+v err=%v", cfg, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error for env context_window 1023")
+			}
+		})
+
+		t.Run("flag_"+tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			cfg, err := LoadFromDir(t.TempDir(), FlagOverrides{ContextWindow: tc.cw})
+			if tc.ok && (err != nil || cfg.ContextWindow != 1024 || cfg.ContextWindowSource != "flag") {
+				t.Fatalf("expected 1024 ok, got cfg=%+v err=%v", cfg, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected error for flag context_window 1023")
+			}
+		})
+	}
+
+	// Budget tier boundary values: 12288, 12289, 32767, 32768
+	if b := BudgetForContextWindow(12288); b.SchemaBatchSize != 8 || b.QueryMaxLimit != 25 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 12288 tier: %+v", b)
+	}
+	if b := BudgetForContextWindow(12289); b.SchemaBatchSize != 16 || b.QueryMaxLimit != 50 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 12289 tier: %+v", b)
+	}
+	if b := BudgetForContextWindow(32767); b.SchemaBatchSize != 16 || b.QueryMaxLimit != 50 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 32767 tier: %+v", b)
+	}
+	if b := BudgetForContextWindow(32768); b.SchemaBatchSize != 30 || b.QueryMaxLimit != 100 || b.ReserveOutputTokens != 2048 {
+		t.Fatalf("unexpected 32768 tier: %+v", b)
+	}
+
+	// Unhyphenated phi3 / phi4 and granite prefix heuristics
+	for _, m := range []string{"phi3", "phi4", "granite", "granite3.1"} {
+		tokens, src := DefaultContextWindowForModel(m)
+		if tokens != 8192 || src != "model_heuristic" {
+			t.Fatalf("DefaultContextWindowForModel(%q) = (%d, %q), want (8192, model_heuristic)", m, tokens, src)
+		}
 	}
 }

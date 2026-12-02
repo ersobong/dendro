@@ -15,23 +15,28 @@ import (
 
 // Default constants for public, local-first configuration.
 const (
-	DefaultBaseURL  = "http://localhost:11434/v1"
-	DefaultModel    = "ggml-org/gpt-oss-20b-GGUF:mxfp4"
-	DefaultAPIKey   = "local-key"
-	DefaultTimeout  = 180 * time.Second
-	DefaultMaxTurns = 12
+	DefaultBaseURL       = "http://localhost:11434/v1"
+	DefaultModel         = "ggml-org/gpt-oss-20b-GGUF:mxfp4"
+	DefaultAPIKey        = "local-key"
+	DefaultTimeout       = 180 * time.Second
+	DefaultMaxTurns      = 12
+	DefaultContextWindow = 65536
+	SmallContextWindow   = 8192
+	MinContextWindow     = 1024
 )
 
 // Config holds resolved runtime and LLM provider configuration values.
 type Config struct {
-	BaseURL    string
-	Model      string
-	APIKey     string `json:"-"`
-	Timeout    time.Duration
-	MaxTurns   int
-	NoLLM      bool
-	JSONOutput bool
-	ConfigPath string
+	BaseURL             string
+	Model               string
+	APIKey              string `json:"-"`
+	Timeout             time.Duration
+	MaxTurns            int
+	NoLLM               bool
+	JSONOutput          bool
+	ConfigPath          string
+	ContextWindow       int
+	ContextWindowSource string
 }
 
 // LogValue returns a slog.Value with APIKey redacted.
@@ -49,6 +54,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("no_llm", c.NoLLM),
 		slog.Bool("json_output", c.JSONOutput),
 		slog.String("config_path", c.ConfigPath),
+		slog.Int("context_window", c.ContextWindow),
 	)
 }
 
@@ -59,21 +65,22 @@ func (c Config) String() string {
 		redacted = "[REDACTED]"
 	}
 	return fmt.Sprintf(
-		"BaseURL=%s Model=%s APIKey=%s Timeout=%s MaxTurns=%d NoLLM=%t JSONOutput=%t ConfigPath=%s",
-		c.BaseURL, c.Model, redacted, c.Timeout, c.MaxTurns, c.NoLLM, c.JSONOutput, c.ConfigPath,
+		"BaseURL=%s Model=%s APIKey=%s Timeout=%s MaxTurns=%d NoLLM=%t JSONOutput=%t ConfigPath=%s ContextWindow=%d",
+		c.BaseURL, c.Model, redacted, c.Timeout, c.MaxTurns, c.NoLLM, c.JSONOutput, c.ConfigPath, c.ContextWindow,
 	)
 }
 
 // FlagOverrides holds values parsed from CLI flags.
 type FlagOverrides struct {
-	BaseURL    string
-	Model      string
-	APIKey     string
-	Timeout    time.Duration
-	MaxTurns   int
-	NoLLM      bool
-	JSONOutput bool
-	ConfigPath string
+	BaseURL       string
+	Model         string
+	APIKey        string
+	Timeout       time.Duration
+	MaxTurns      int
+	NoLLM         bool
+	JSONOutput    bool
+	ConfigPath    string
+	ContextWindow int
 }
 
 // BindFlags binds CLI flags to FlagOverrides on the provided FlagSet.
@@ -86,6 +93,7 @@ func BindFlags(fs *flag.FlagSet, opts *FlagOverrides) {
 	fs.BoolVar(&opts.NoLLM, "no-llm", false, "Disable LLM usage for deterministic-only inspection")
 	fs.BoolVar(&opts.JSONOutput, "json", false, "Emit machine-readable JSON output")
 	fs.StringVar(&opts.ConfigPath, "config", "", "Path to explicit JSON configuration file")
+	fs.IntVar(&opts.ContextWindow, "context-window", 0, "Maximum context window in tokens (0 = auto-detect)")
 }
 
 // Load loads configuration using the current working directory.
@@ -122,6 +130,25 @@ func parsePositiveIntEnv(key string) (int, bool, error) {
 		return 0, false, fmt.Errorf("invalid %s=%q: must be a positive integer", key, val)
 	}
 	return n, true, nil
+}
+
+func parsePositiveIntEnvFirst(keys ...string) (int, bool, error) {
+	for _, key := range keys {
+		val, ok := os.LookupEnv(key)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			continue
+		}
+		n, err := strconv.Atoi(trimmed)
+		if err != nil || n <= 0 {
+			return 0, false, fmt.Errorf("invalid %s=%q: must be a positive integer", key, val)
+		}
+		return n, true, nil
+	}
+	return 0, false, nil
 }
 
 // LoadFromDir loads configuration using workDir for local .dendro.json discovery.
@@ -161,6 +188,7 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 			APIKey         string `json:"api_key"`
 			TimeoutSeconds int    `json:"timeout_seconds"`
 			MaxTurns       int    `json:"max_turns"`
+			ContextWindow  int    `json:"context_window"`
 		}
 		var jc jsonCfg
 		if err := json.Unmarshal(data, &jc); err != nil {
@@ -171,6 +199,9 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 		}
 		if jc.MaxTurns < 0 {
 			return Config{}, fmt.Errorf("invalid max_turns=%d in %s: must be non-negative", jc.MaxTurns, p)
+		}
+		if jc.ContextWindow < 0 || (jc.ContextWindow > 0 && jc.ContextWindow < MinContextWindow) {
+			return Config{}, fmt.Errorf("invalid context_window=%d in %s: must be 0 or >= %d", jc.ContextWindow, p, MinContextWindow)
 		}
 
 		if v := strings.TrimSpace(jc.BaseURL); v != "" {
@@ -187,6 +218,10 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 		}
 		if jc.MaxTurns > 0 {
 			cfg.MaxTurns = jc.MaxTurns
+		}
+		if jc.ContextWindow > 0 {
+			cfg.ContextWindow = jc.ContextWindow
+			cfg.ContextWindowSource = "config_file"
 		}
 		cfg.ConfigPath = p
 		break
@@ -212,6 +247,15 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	} else if ok {
 		cfg.MaxTurns = mt
 	}
+	if cw, ok, err := parsePositiveIntEnvFirst("DENDRO_CONTEXT_WINDOW", "OPENAI_CONTEXT_WINDOW"); err != nil {
+		return Config{}, err
+	} else if ok {
+		if cw < MinContextWindow {
+			return Config{}, fmt.Errorf("invalid context_window=%d from environment: must be >= %d", cw, MinContextWindow)
+		}
+		cfg.ContextWindow = cw
+		cfg.ContextWindowSource = "env"
+	}
 
 	// CLI flag overrides.
 	if opts.Timeout < 0 {
@@ -219,6 +263,9 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	}
 	if opts.MaxTurns < 0 {
 		return Config{}, fmt.Errorf("invalid --max-turns=%d: must be non-negative", opts.MaxTurns)
+	}
+	if opts.ContextWindow < 0 || (opts.ContextWindow > 0 && opts.ContextWindow < MinContextWindow) {
+		return Config{}, fmt.Errorf("invalid --context-window=%d: must be 0 or >= %d", opts.ContextWindow, MinContextWindow)
 	}
 	if v := strings.TrimSpace(opts.BaseURL); v != "" {
 		cfg.BaseURL = v
@@ -236,6 +283,10 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	}
 	if opts.MaxTurns > 0 {
 		cfg.MaxTurns = opts.MaxTurns
+	}
+	if opts.ContextWindow > 0 {
+		cfg.ContextWindow = opts.ContextWindow
+		cfg.ContextWindowSource = "flag"
 	}
 	if opts.NoLLM {
 		cfg.NoLLM = true

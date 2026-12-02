@@ -116,3 +116,22 @@ func TestFlagAndHelpEdgeCases(t *testing.T) {
 		t.Fatalf("expected error for unknown flag")
 	}
 }
+
+func TestContextWindowFlagParsing(t *testing.T) {
+	for _, args := range [][]string{
+		{"inspect", "../../testdata/mixed", "--no-llm", "--context-window", "8192"},
+		{"inspect", "--context-window", "8192", "../../testdata/mixed", "--no-llm"},
+	} {
+		out, errOut, err := runCLI(t, args, nil)
+		if err != nil {
+			t.Fatalf("runCLI(%v) returned error: %v (stderr=%s)", args, err, errOut)
+		}
+		if !strings.Contains(out, "Overview:") {
+			t.Fatalf("runCLI(%v) missing Overview output: %s", args, out)
+		}
+	}
+
+	if _, _, err := runCLI(t, []string{"inspect", "../../testdata/mixed", "--no-llm", "--context-window", "512"}, nil); err == nil {
+		t.Fatal("expected validation error for --context-window 512")
+	}
+}
