@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -240,6 +241,49 @@ func TestChatCompletion(t *testing.T) {
 			t.Fatalf("expected deadline error, got %v", err)
 		}
 	})
+
+	// 6. llama.cpp exceed_context_size_error (HTTP 400)
+	t.Run("exceed_context_size_error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":400,"message":"request (10334 tokens) exceeds the available context size (8192 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":10334,"n_ctx":8192}}`)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{APIKey: "test-key", Model: "granite4.2:8b"})
+		_, err := client.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "Hi"}}})
+		var ctxErr *ContextLengthExceededError
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected *ContextLengthExceededError, got %T: %v", err, err)
+		}
+		if ctxErr.StatusCode != http.StatusBadRequest || ctxErr.PromptTokens != 10334 || ctxErr.ContextWindow != 8192 {
+			t.Fatalf("unexpected ContextLengthExceededError fields: %+v", ctxErr)
+		}
+		if !strings.Contains(ctxErr.Error(), "10334") || !strings.Contains(ctxErr.Error(), "8192") {
+			t.Fatalf("expected error string to contain token counts, got %q", ctxErr.Error())
+		}
+	})
+
+	// 7. OpenAI-style context_length_exceeded (HTTP 400)
+	t.Run("openai_context_length_exceeded", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 10334 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}`)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{APIKey: "test-key", Model: "gpt-4o"})
+		_, err := client.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "Hi"}}})
+		var ctxErr *ContextLengthExceededError
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected *ContextLengthExceededError, got %T: %v", err, err)
+		}
+		if ctxErr.StatusCode != http.StatusBadRequest || !strings.Contains(ctxErr.Error(), "maximum context length") {
+			t.Fatalf("unexpected ContextLengthExceededError: %+v", ctxErr)
+		}
+	})
 }
 
 func TestClientEdgeCases(t *testing.T) {
@@ -349,11 +393,15 @@ func TestDetectContextWindow(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path != "/v1/models" {
+					switch r.URL.Path {
+					case "/v1/models":
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, tc.payload)
+					case "/props":
+						http.NotFound(w, r)
+					default:
 						t.Fatalf("unexpected path %s", r.URL.Path)
 					}
-					w.Header().Set("Content-Type", "application/json")
-					fmt.Fprint(w, tc.payload)
 				}))
 				defer srv.Close()
 
@@ -371,6 +419,27 @@ func TestDetectContextWindow(t *testing.T) {
 					t.Fatalf("DetectContextWindow expected (%d, provider_detected), got (%d, %q)", tc.want, tokens, src)
 				}
 			})
+		}
+	})
+
+	t.Run("props_overrides_larger_n_ctx_train", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/models":
+				fmt.Fprint(w, `{"data":[{"id":"llama-model","meta":{"n_ctx_train":131072}}]}`)
+			case "/props":
+				fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":8192}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient(config.Config{BaseURL: srv.URL + "/v1", Model: "llama-model"})
+		tokens, src := c.DetectContextWindow(context.Background())
+		if tokens != 8192 || src != "provider_detected" {
+			t.Fatalf("expected active runtime n_ctx (8192, provider_detected), got (%d, %q)", tokens, src)
 		}
 	})
 

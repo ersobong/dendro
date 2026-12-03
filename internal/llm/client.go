@@ -89,6 +89,99 @@ type ChatResponse struct {
 	Usage   Usage    `json:"usage"`
 }
 
+// ContextLengthExceededError indicates the provider rejected a request because
+// the prompt exceeded the server's active context window.
+type ContextLengthExceededError struct {
+	StatusCode    int
+	Message       string
+	PromptTokens  int
+	ContextWindow int
+}
+
+// Error returns a human-readable error message including status, token counts, and provider message.
+func (e *ContextLengthExceededError) Error() string {
+	var parts []string
+	if e.StatusCode > 0 {
+		parts = append(parts, fmt.Sprintf("status %d", e.StatusCode))
+	}
+	if e.PromptTokens > 0 {
+		parts = append(parts, fmt.Sprintf("prompt_tokens=%d", e.PromptTokens))
+	}
+	if e.ContextWindow > 0 {
+		parts = append(parts, fmt.Sprintf("context_window=%d", e.ContextWindow))
+	}
+	header := "context length exceeded"
+	if len(parts) > 0 {
+		header += " (" + strings.Join(parts, ", ") + ")"
+	}
+	if msg := strings.TrimSpace(e.Message); msg != "" {
+		return header + ": " + msg
+	}
+	return header
+}
+
+func parseContextLengthExceededError(statusCode int, body []byte) *ContextLengthExceededError {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusRequestEntityTooLarge {
+		return nil
+	}
+
+	var env struct {
+		Error struct {
+			Code          any    `json:"code"`
+			Type          string `json:"type"`
+			Message       string `json:"message"`
+			NPromptTokens int    `json:"n_prompt_tokens"`
+			NCtx          int    `json:"n_ctx"`
+		} `json:"error"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+
+	_ = json.Unmarshal(body, &env)
+
+	errType := strings.TrimSpace(env.Error.Type)
+	if errType == "" {
+		errType = strings.TrimSpace(env.Type)
+	}
+	errCodeStr := ""
+	if s, ok := env.Error.Code.(string); ok {
+		errCodeStr = strings.TrimSpace(s)
+	}
+	errMsg := strings.TrimSpace(env.Error.Message)
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(env.Message)
+	}
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(string(body))
+	}
+
+	haystack := strings.ToLower(strings.Join([]string{errType, errCodeStr, errMsg}, " "))
+	signals := []string{
+		"exceed_context_size_error",
+		"context_length_exceeded",
+		"exceeds the available context size",
+		"maximum context length",
+		"too many tokens",
+	}
+	matched := false
+	for _, sig := range signals {
+		if strings.Contains(haystack, sig) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return nil
+	}
+
+	return &ContextLengthExceededError{
+		StatusCode:    statusCode,
+		Message:       errMsg,
+		PromptTokens:  env.Error.NPromptTokens,
+		ContextWindow: env.Error.NCtx,
+	}
+}
+
 // HealthStatus represents LLM health check status.
 type HealthStatus struct {
 	Online                 bool     `json:"online"`
@@ -365,11 +458,14 @@ func (c *Client) DetectContextWindow(ctx context.Context) (tokens int, source st
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
+	origin := c.originURL()
 	if status, err := c.CheckHealth(probeCtx); err == nil && status.ContextWindow >= config.MinContextWindow {
+		if propsCtx := c.probeLlamaCppProps(probeCtx, origin); propsCtx >= config.MinContextWindow && propsCtx < status.ContextWindow {
+			return propsCtx, "provider_detected"
+		}
 		return status.ContextWindow, "provider_detected"
 	}
 
-	origin := c.originURL()
 	if n := c.probeLlamaCppProps(probeCtx, origin); n >= config.MinContextWindow {
 		return n, "provider_detected"
 	}
@@ -423,6 +519,9 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatRespo
 	}
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		if ctxErr := parseContextLengthExceededError(httpResp.StatusCode, body); ctxErr != nil {
+			return respChat, ctxErr
+		}
 		snippet := strings.TrimSpace(string(body))
 		if len(snippet) > 200 {
 			snippet = snippet[:200] + "..."

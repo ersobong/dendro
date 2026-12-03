@@ -229,6 +229,7 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 	for turn := 1; turn <= a.maxTurns; turn++ {
 		var msg llm.Message
 		retriedEmpty := false
+		retriedOverflow := false
 		for {
 			a.compactHistoryForBudget(toolsBytes)
 			resp, err := a.client.ChatCompletion(ctx, llm.ChatRequest{
@@ -236,6 +237,14 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 				Tools:    tools,
 			})
 			if err != nil {
+				var ctxErr *llm.ContextLengthExceededError
+				if errors.As(err, &ctxErr) && !retriedOverflow {
+					retriedOverflow = true
+					currentBytes := estimateInputBytes(a.messages, toolsBytes)
+					a.adjustBudgetForContextOverflow(ctxErr, currentBytes)
+					a.compactHistoryAggressive(toolsBytes)
+					continue
+				}
 				rollback()
 				return AnswerResult{
 					TurnsUsed: turn - 1,
@@ -320,4 +329,33 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 		ToolCalls: totalToolCalls,
 		ToolTrace: trace,
 	}, fmt.Errorf("exceeded maximum tool-calling turns (%d) without a final answer", a.maxTurns)
+}
+
+func (a *Agent) adjustBudgetForContextOverflow(ctxErr *llm.ContextLengthExceededError, currentBytes int) {
+	if ctxErr.ContextWindow >= config.MinContextWindow && (a.budget.ContextWindow == 0 || ctxErr.ContextWindow < a.budget.ContextWindow) {
+		a.budget = config.BudgetForContextWindow(ctxErr.ContextWindow)
+	}
+	if currentBytes <= 0 {
+		return
+	}
+	if ctxErr.PromptTokens > 0 && ctxErr.ContextWindow > 0 {
+		targetTokens := ctxErr.ContextWindow - a.budget.ReserveOutputTokens
+		if targetTokens <= 0 {
+			targetTokens = (ctxErr.ContextWindow * 3) / 4
+		}
+		scaled := int((int64(currentBytes) * int64(targetTokens) * 9) / (int64(ctxErr.PromptTokens) * 10))
+		if scaled < 1024 {
+			scaled = 1024
+		}
+		if scaled < a.budget.MaxInputBytes {
+			a.budget.MaxInputBytes = scaled
+		}
+	}
+	if a.budget.MaxInputBytes >= currentBytes {
+		tightened := (currentBytes * 3) / 4
+		if tightened < 1024 {
+			tightened = 1024
+		}
+		a.budget.MaxInputBytes = tightened
+	}
 }

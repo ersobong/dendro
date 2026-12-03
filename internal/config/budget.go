@@ -69,7 +69,12 @@ func BudgetForContextWindow(tokens int) ContextBudget {
 	if tokens/4 < reserve {
 		reserve = tokens / 4
 	}
-	maxInputBytes := (tokens - reserve) * 3
+	var maxInputBytes int
+	if tokens <= 12288 {
+		maxInputBytes = ((tokens - reserve) * 11) / 5
+	} else {
+		maxInputBytes = (tokens - reserve) * 3
+	}
 
 	// Tiered limits based on token count.
 	var sbSize, sLines, sChars, qDef, qMax, cLines, cWin, mPreview int

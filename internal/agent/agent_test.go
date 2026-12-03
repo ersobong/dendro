@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -1283,6 +1284,107 @@ func TestUnicodePrefixAndToolObjectValidation(t *testing.T) {
 		}
 		if res.ToolCalls != 1 || res.ToolTrace[0].ToolCallID != "native_call_1" {
 			t.Fatalf("expected ToolCallID=native_call_1, got %+v", res.ToolTrace)
+		}
+	})
+}
+
+func TestContextLengthExceededAutoCompactionRecovery(t *testing.T) {
+	t.Run("recovers_and_updates_budget", func(t *testing.T) {
+		st := setupVerbose8KStore(t)
+		var step atomic.Int32
+		var reqs []llm.ChatRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req llm.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			reqs = append(reqs, req)
+			n := int(step.Add(1))
+			switch n {
+			case 1:
+				_ = json.NewEncoder(w).Encode(llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+					ToolCalls: []llm.ToolCall{{ID: "q1", Type: "function", Function: llm.FunctionCall{Name: "query_logs", Arguments: `{"limit":25}`}}},
+				}}}})
+			case 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"code":400,"message":"request (10334 tokens) exceeds the available context size (8192 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":10334,"n_ctx":8192}}`)
+			default:
+				_ = json.NewEncoder(w).Encode(llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+					Content: "Recovered after compaction [verbose.log:1].",
+				}}}})
+			}
+		}))
+		defer srv.Close()
+
+		// Start with default 64K budget (e.g. if /v1/models reported n_ctx_train: 131072).
+		budget := config.BudgetForContextWindow(config.DefaultContextWindow)
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "llama-model", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 2, ContextBudget: &budget})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		res, err := ag.Ask(context.Background(), "Summarize verbose.log errors")
+		if err != nil {
+			t.Fatalf("expected auto-compaction retry to succeed, got err: %v", err)
+		}
+		if res.Answer != "Recovered after compaction [verbose.log:1]." || res.TurnsUsed != 2 {
+			t.Fatalf("unexpected Ask result: %+v", res)
+		}
+		if ag.budget.ContextWindow != 8192 {
+			t.Fatalf("expected agent budget ContextWindow updated to 8192, got %d", ag.budget.ContextWindow)
+		}
+		if len(reqs) != 3 {
+			t.Fatalf("expected 3 ChatCompletion requests (turn1, overflow400, retry), got %d", len(reqs))
+		}
+		toolsBytes := estimateToolsBytes(Tools())
+		beforeBytes := estimateInputBytes(reqs[1].Messages, toolsBytes)
+		afterBytes := estimateInputBytes(reqs[2].Messages, toolsBytes)
+		if afterBytes >= beforeBytes {
+			t.Fatalf("expected retry request bytes (%d) < failed request bytes (%d)", afterBytes, beforeBytes)
+		}
+	})
+
+	t.Run("fails_twice_clean_rollback", func(t *testing.T) {
+		st := setupTestStore(t, false)
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := int(step.Add(1))
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(llm.ChatResponse{Choices: []llm.Choice{{Message: llm.Message{
+					Content: "Seeded reply [auth.log:1].",
+				}}}})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":400,"message":"request (10334 tokens) exceeds the available context size (8192 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":10334,"n_ctx":8192}}`)
+		}))
+		defer srv.Close()
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "llama-model", APIKey: "k", Timeout: 5 * time.Second})
+		ag, err := New(st, client, AgentOptions{MaxTurns: 3})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := ag.Ask(context.Background(), "Seed question"); err != nil {
+			t.Fatalf("seed Ask: %v", err)
+		}
+		before := ag.History()
+
+		_, err = ag.Ask(context.Background(), "Overflow question")
+		var ctxErr *llm.ContextLengthExceededError
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected *llm.ContextLengthExceededError, got %T: %v", err, err)
+		}
+		if ctxErr.PromptTokens != 10334 || ctxErr.ContextWindow != 8192 {
+			t.Fatalf("unexpected ContextLengthExceededError: %+v", ctxErr)
+		}
+		after := ag.History()
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("expected history rollback to exact pre-turn snapshot:\nbefore=%+v\nafter=%+v", before, after)
 		}
 	})
 }
