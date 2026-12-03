@@ -1,0 +1,88 @@
+package cli
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/debug"
+	"strings"
+)
+
+var (
+	Version     = "0.1.0-dev"
+	BuildNumber = "local"
+	Commit      = ""
+	BuildDate   = ""
+)
+
+var readBuildInfo = debug.ReadBuildInfo
+
+type BuildMetadata struct {
+	Version   string `json:"version"`
+	Build     string `json:"build"`
+	Commit    string `json:"commit"`
+	BuildDate string `json:"build_date"`
+	GoVersion string `json:"go_version"`
+}
+
+func CurrentBuildInfo() BuildMetadata {
+	v := strings.TrimSpace(Version)
+	if v == "" {
+		v = "0.1.0-dev"
+	}
+	b := strings.TrimSpace(BuildNumber)
+	if b == "" {
+		b = "local"
+	}
+	c := strings.TrimSpace(Commit)
+	d := strings.TrimSpace(BuildDate)
+	goVer := runtime.Version()
+
+	if info, ok := readBuildInfo(); ok && info != nil {
+		if info.GoVersion != "" {
+			goVer = info.GoVersion
+		}
+		var vcsRev, vcsTime, vcsMod string
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				vcsRev = s.Value
+			case "vcs.time":
+				vcsTime = s.Value
+			case "vcs.modified":
+				vcsMod = s.Value
+			}
+		}
+		if c == "" && vcsRev != "" {
+			rev := vcsRev
+			if len(rev) > 7 {
+				rev = rev[:7]
+			}
+			if vcsMod == "true" {
+				rev += "-dirty"
+			}
+			c = rev
+		}
+		if d == "" && vcsTime != "" {
+			d = vcsTime
+		}
+	}
+
+	if c == "" {
+		c = "unknown"
+	}
+	if d == "" {
+		d = "unknown"
+	}
+
+	return BuildMetadata{
+		Version:   v,
+		Build:     b,
+		Commit:    c,
+		BuildDate: d,
+		GoVersion: goVer,
+	}
+}
+
+func FormatVersion(meta BuildMetadata) string {
+	return fmt.Sprintf("dendro %s (build %s, commit %s, built %s)", meta.Version, meta.Build, meta.Commit, meta.BuildDate)
+}
