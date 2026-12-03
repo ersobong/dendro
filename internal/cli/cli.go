@@ -135,6 +135,7 @@ Commands:
   inspect <path> [--no-llm] [--json]   Inspect log dataset at <path>
   ask <path> <question> [--json]       Ask a question about logs at <path>
   chat <path>                          Interactive chat session
+  version [--json]                     Show version and build metadata
 
 Options:
   --config <path>      Path to JSON configuration file

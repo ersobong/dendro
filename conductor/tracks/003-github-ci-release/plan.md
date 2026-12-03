@@ -1,4 +1,3 @@
-```markdown
 # Track 003 Implementation Plan (`003-github-ci-release`)
 
 ## Overview
@@ -34,4 +33,3 @@ This plan breaks Track 003 (GitHub Actions CI & On-Demand Release Pipeline) into
 - [ ] Update `README.md` and `CONTRIBUTING.md` to document CI checks and how to cut an on-demand release (GitHub UI + `gh workflow run`).
 - [ ] Check off Track 003 items in `plan.md` and update status in `conductor/tracks.md`.
 - [ ] **Verification**: Validate YAML syntax, verify cross-compilation with `-ldflags` locally (`./bin/dendro --version`), verify `git archive` source snapshot contents, and confirm GitHub Actions CI passes on the PR.
-```

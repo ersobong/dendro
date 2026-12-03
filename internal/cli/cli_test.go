@@ -487,7 +487,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		t.Fatalf("clean VCS fallback mismatch: %+v", meta)
 	}
 
-	// 2. Dirty VCS revision (vcs.modified before vcs.revision and after)
+	// 2a. Dirty VCS revision (vcs.modified after vcs.revision)
 	readBuildInfo = func() (*debug.BuildInfo, bool) {
 		return &debug.BuildInfo{
 			GoVersion: "go1.25.0",
@@ -499,7 +499,29 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 	}
 	meta = CurrentBuildInfo()
 	if meta.Commit != "fedcba9-dirty" {
-		t.Fatalf("dirty VCS fallback mismatch: got %q, want %q", meta.Commit, "fedcba9-dirty")
+		t.Fatalf("dirty VCS fallback (after) mismatch: got %q, want %q", meta.Commit, "fedcba9-dirty")
+	}
+
+	// 2b. Dirty VCS revision (vcs.modified before vcs.revision)
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			GoVersion: "go1.25.0",
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.modified", Value: "true"},
+				{Key: "vcs.revision", Value: "fedcba9876543210"},
+			},
+		}, true
+	}
+	meta = CurrentBuildInfo()
+	if meta.Commit != "fedcba9-dirty" {
+		t.Fatalf("dirty VCS fallback (before) mismatch: got %q, want %q", meta.Commit, "fedcba9-dirty")
+	}
+
+	// 2c. Explicit Commit is NOT suffixed with -dirty even when vcs.modified == "true"
+	Commit = "deadbee"
+	meta = CurrentBuildInfo()
+	if meta.Commit != "deadbee" {
+		t.Fatalf("explicit Commit with vcs.modified=true mismatch: got %q, want %q", meta.Commit, "deadbee")
 	}
 
 	// 3. No build info + blank Version/BuildNumber
