@@ -17,8 +17,19 @@ import (
 	"dendro/internal/store"
 )
 
-// Version of the dendro CLI.
-const Version = "0.1.0"
+func writeVersion(stdout io.Writer, jsonOut bool) error {
+	bi := CurrentBuildInfo()
+	if jsonOut {
+		b, err := json.MarshalIndent(bi, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal version JSON: %w", err)
+		}
+		_, err = io.WriteString(stdout, string(b)+"\n")
+		return err
+	}
+	_, err := io.WriteString(stdout, FormatVersion(bi)+"\n")
+	return err
+}
 
 // Run executes the dendro CLI with the provided arguments and I/O streams.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -38,8 +49,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return fmt.Errorf("failed to parse flags: %w", err)
 	}
 	if showVersion {
-		fmt.Fprintln(stdout, Version)
-		return nil
+		return writeVersion(stdout, overrides.JSONOutput)
 	}
 
 	if len(pos) > 0 {
@@ -48,8 +58,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			fmt.Fprintln(stdout, usage())
 			return nil
 		case "version":
-			fmt.Fprintln(stdout, Version)
-			return nil
+			return writeVersion(stdout, overrides.JSONOutput)
 		}
 	}
 
@@ -126,6 +135,7 @@ Commands:
   inspect <path> [--no-llm] [--json]   Inspect log dataset at <path>
   ask <path> <question> [--json]       Ask a question about logs at <path>
   chat <path>                          Interactive chat session
+  version [--json]                     Show version and build metadata
 
 Options:
   --config <path>      Path to JSON configuration file
@@ -280,7 +290,8 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 		return fmt.Errorf("failed to create agent: %w", err)
 	}
 
-	fmt.Fprintln(stdout, "Dendro chat session")
+	bi := CurrentBuildInfo()
+	fmt.Fprintf(stdout, "Dendro chat session (%s, build %s, commit %s)\n", bi.Version, bi.Build, bi.Commit)
 	fmt.Fprintf(stdout, "  Files: %d, Lines: %d, Model: %s\n", ov.TotalFiles, ov.TotalLines, cfg.Model)
 	fmt.Fprintln(stdout, "  Type /help for commands")
 
@@ -299,7 +310,7 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 			if strings.HasPrefix(trimmed, "/") {
 				switch strings.ToLower(trimmed) {
 				case "/help":
-					fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /reset, /help, /quit")
+					fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /version, /reset, /help, /quit")
 				case "/overview":
 					printOverview(stdout, ov)
 				case "/files":
@@ -313,6 +324,8 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 					fmt.Fprintln(stdout, "History reset.")
 				case "/quit", "/exit":
 					return nil
+				case "/version":
+					fmt.Fprintln(stdout, FormatVersion(CurrentBuildInfo()))
 				default:
 					fmt.Fprintf(stderr, "unknown command: %s\n", trimmed)
 				}

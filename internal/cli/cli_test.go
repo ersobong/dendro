@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -323,7 +324,7 @@ func TestErrorCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--version returned error: %v", err)
 	}
-	if strings.TrimSpace(out) != Version {
+	if strings.TrimSpace(out) != FormatVersion(CurrentBuildInfo()) {
 		t.Fatalf("--version output incorrect: %s", out)
 	}
 }
@@ -387,5 +388,188 @@ func TestAskContextWindow8192Propagation(t *testing.T) {
 	}
 	if qOut.TotalMatches != 20 || qOut.Limit != 15 || qOut.ReturnedCount != 15 || !qOut.HasMore {
 		t.Fatalf("expected 8K query_logs budget (limit=15, returned=15, has_more=true), got %+v", qOut)
+	}
+}
+
+func TestVersionOutputInjected(t *testing.T) {
+	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	t.Cleanup(func() {
+		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+	})
+
+	Version = "v1.2.3"
+	BuildNumber = "42"
+	Commit = "abc1234"
+	BuildDate = "2026-12-03T12:00:00Z"
+
+	want := "dendro v1.2.3 (build 42, commit abc1234, built 2026-12-03T12:00:00Z)"
+	for _, args := range [][]string{{"--version"}, {"version"}} {
+		out, errOut, err := runCLI(t, args, nil)
+		if err != nil {
+			t.Fatalf("%v returned error: %v", args, err)
+		}
+		if errOut != "" {
+			t.Fatalf("%v unexpected stderr: %s", args, errOut)
+		}
+		if strings.TrimSpace(out) != want {
+			t.Fatalf("%v output = %q, want %q", args, strings.TrimSpace(out), want)
+		}
+	}
+}
+
+func TestVersionJSONOutput(t *testing.T) {
+	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	t.Cleanup(func() {
+		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+	})
+
+	Version = "v1.2.3"
+	BuildNumber = "99"
+	Commit = "deadbee"
+	BuildDate = "2026-12-03T00:00:00Z"
+
+	for _, args := range [][]string{
+		{"--version", "--json"},
+		{"version", "--json"},
+		{"--version", "--json", "--config", "/nonexistent/dendro.json"},
+	} {
+		out, errOut, err := runCLI(t, args, nil)
+		if err != nil {
+			t.Fatalf("%v returned error: %v", args, err)
+		}
+		if errOut != "" {
+			t.Fatalf("%v unexpected stderr: %s", args, errOut)
+		}
+		var raw map[string]string
+		if err := json.Unmarshal([]byte(out), &raw); err != nil {
+			t.Fatalf("%v invalid JSON: %v\n%s", args, err, out)
+		}
+		for _, k := range []string{"version", "build", "commit", "build_date", "go_version"} {
+			if _, ok := raw[k]; !ok {
+				t.Fatalf("%v JSON missing key %q: %s", args, k, out)
+			}
+		}
+		var meta BuildMetadata
+		if err := json.Unmarshal([]byte(out), &meta); err != nil {
+			t.Fatalf("%v unmarshal BuildMetadata: %v", args, err)
+		}
+		if meta.Version != "v1.2.3" || meta.Build != "99" || meta.Commit != "deadbee" || meta.BuildDate != "2026-12-03T00:00:00Z" || meta.GoVersion == "" {
+			t.Fatalf("%v metadata mismatch: %+v", args, meta)
+		}
+	}
+}
+
+func TestCurrentBuildInfoFallbacks(t *testing.T) {
+	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	origRead := readBuildInfo
+	t.Cleanup(func() {
+		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+		readBuildInfo = origRead
+	})
+
+	// 1. Clean VCS revision + time
+	Version = "0.1.0-dev"
+	BuildNumber = "local"
+	Commit = ""
+	BuildDate = ""
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			GoVersion: "go1.25.0",
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "1234567890abcdef"},
+				{Key: "vcs.time", Value: "2026-12-03T01:02:03Z"},
+				{Key: "vcs.modified", Value: "false"},
+			},
+		}, true
+	}
+	meta := CurrentBuildInfo()
+	if meta.Commit != "1234567" || meta.BuildDate != "2026-12-03T01:02:03Z" || meta.GoVersion != "go1.25.0" {
+		t.Fatalf("clean VCS fallback mismatch: %+v", meta)
+	}
+
+	// 2a. Dirty VCS revision (vcs.modified after vcs.revision)
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			GoVersion: "go1.25.0",
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "fedcba9876543210"},
+				{Key: "vcs.modified", Value: "true"},
+			},
+		}, true
+	}
+	meta = CurrentBuildInfo()
+	if meta.Commit != "fedcba9-dirty" {
+		t.Fatalf("dirty VCS fallback (after) mismatch: got %q, want %q", meta.Commit, "fedcba9-dirty")
+	}
+
+	// 2b. Dirty VCS revision (vcs.modified before vcs.revision)
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			GoVersion: "go1.25.0",
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.modified", Value: "true"},
+				{Key: "vcs.revision", Value: "fedcba9876543210"},
+			},
+		}, true
+	}
+	meta = CurrentBuildInfo()
+	if meta.Commit != "fedcba9-dirty" {
+		t.Fatalf("dirty VCS fallback (before) mismatch: got %q, want %q", meta.Commit, "fedcba9-dirty")
+	}
+
+	// 2c. Explicit Commit is NOT suffixed with -dirty even when vcs.modified == "true"
+	Commit = "deadbee"
+	meta = CurrentBuildInfo()
+	if meta.Commit != "deadbee" {
+		t.Fatalf("explicit Commit with vcs.modified=true mismatch: got %q, want %q", meta.Commit, "deadbee")
+	}
+
+	// 3. No build info + blank Version/BuildNumber
+	Version = "   "
+	BuildNumber = ""
+	Commit = ""
+	BuildDate = ""
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return nil, false
+	}
+	meta = CurrentBuildInfo()
+	if meta.Version != "0.1.0-dev" || meta.Build != "local" || meta.Commit != "unknown" || meta.BuildDate != "unknown" {
+		t.Fatalf("missing BuildInfo fallback mismatch: %+v", meta)
+	}
+}
+
+func TestChatBannerAndSlashVersion(t *testing.T) {
+	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	t.Cleanup(func() {
+		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+	})
+
+	Version = "v0.2.0"
+	BuildNumber = "77"
+	Commit = "deadbee"
+	BuildDate = "2026-12-03T00:00:00Z"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	input := strings.NewReader("/help\n/version\n/quit\n")
+	args := []string{"chat", "../../testdata/mixed", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, input)
+	if err != nil {
+		t.Fatalf("chat returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("unexpected stderr: %s", errOut)
+	}
+	for _, want := range []string{
+		"Dendro chat session (v0.2.0, build 77, commit deadbee)",
+		"/version",
+		"dendro v0.2.0 (build 77, commit deadbee, built 2026-12-03T00:00:00Z)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("chat output missing %q:\n%s", want, out)
+		}
 	}
 }
