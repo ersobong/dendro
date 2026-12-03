@@ -474,7 +474,7 @@ func TestEffectiveContextWindow(t *testing.T) {
 func TestBudgetForContextWindow(t *testing.T) {
 	// 8192
 	b := BudgetForContextWindow(8192)
-	if b.ContextWindow != 8192 || b.ReserveOutputTokens != 2048 || b.MaxInputBytes != 18432 || b.SchemaBatchSize != 8 || b.SchemaSampleLines != 3 || b.SchemaSampleChars != 180 || b.QueryDefaultLimit != 15 || b.QueryMaxLimit != 25 || b.ContextMaxLines != 10 || b.ContextMaxWindowResults != 25 || b.MaxLinePreviewRunes != 200 {
+	if b.ContextWindow != 8192 || b.ReserveOutputTokens != 2048 || b.MaxInputBytes != 13516 || b.SchemaBatchSize != 8 || b.SchemaSampleLines != 3 || b.SchemaSampleChars != 180 || b.QueryDefaultLimit != 15 || b.QueryMaxLimit != 25 || b.ContextMaxLines != 10 || b.ContextMaxWindowResults != 25 || b.MaxLinePreviewRunes != 200 {
 		t.Errorf("BudgetForContextWindow(8192) incorrect: %+v", b)
 	}
 	// 16384
