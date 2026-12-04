@@ -38,10 +38,19 @@ $ dendro ask <path> "<question>" [--context-window 8192]
 
 # Interactive chat – REPL with commands
 $ dendro chat <path> [--context-window 8192]
-# REPL commands: /overview, /files, /schema, /model, /reset, /help, /quit
+# REPL commands: /overview, /files, /schema, /model, /reset, /help, /quit, /version
 ```
 
 All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
+
+```bash
+# Check version and build metadata
+$ dendro --version
+$ dendro version --json
+# In chat REPL
+$ dendro chat <path>
+/version
+```
 
 ## Configuration & Precedence
 
@@ -70,6 +79,15 @@ Dendro resolves configuration in the following order (highest precedence last):
 3. **Environment variables** – `DENDRO_BASE_URL` / `OPENAI_BASE_URL`, `DENDRO_MODEL` / `OPENAI_MODEL`, `DENDRO_API_KEY` / `OPENAI_API_KEY`, `DENDRO_TIMEOUT_SECONDS`, `DENDRO_MAX_TURNS`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`.
 4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--context-window`, `--no-llm`, `--json`.
 
+## Prebuilt Releases & Version Verification
+
+- **Downloading Prebuilt Binaries**: GitHub Releases provides static binaries for **Linux x64** (`dendro-<version>-linux-amd64`), **Windows 11 x64** (`dendro-<version>-windows-amd64.exe`), a tracked-only source snapshot (`dendro-<version>-source.tar.gz`), and `SHA256SUMS.txt` for checksum verification (`sha256sum -c SHA256SUMS.txt` on Linux; `Get-FileHash` in PowerShell on Windows).
+- **Checking Version & Build Metadata**: Run `dendro --version`, `dendro version --json` (prints `version`, `build`, `commit`, `build_date`, and `go_version`), or `/version` inside `dendro chat`.
+- **Triggering an On-Demand Release (Maintainers)**: Trigger from the GitHub Actions UI (**Actions** → **Release** → **Run workflow** on `main` with `version` and optional `prerelease`), or via the GitHub CLI:
+  ```bash
+  gh workflow run release.yml --ref main -f version=v0.1.0
+  ```
+
 ## Project Structure & Development Quickstart
 
 ```
@@ -89,7 +107,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── CONTRIBUTING.md
 ```
 
-> **Status**: Track 001 (Core Engine) and Track 002 (Small LLM & 8K Context Window Support) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), and Track 003 (GitHub Actions CI & On-Demand Release Pipeline) are complete.
 
 ### Build, Format, Vet, Test
 

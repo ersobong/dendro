@@ -55,6 +55,48 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
 - `go test`: 
 ```
 
-## 4. Security & Configuration Hygiene
+## 4. Automated CI & On-Demand Release Process
+
+### Automated CI Checks (`.github/workflows/ci.yml`)
+- Trigger: `push` and `pull_request` events targeting the `main` branch.
+- Steps:
+  1. **Format** – `gofmt -s` verifies source formatting.
+  2. **Static Analysis** – `go vet ./...` ensures no vet warnings.
+  3. **Unit Tests** – `go test -race -v -count=1 ./...` runs all tests with race detection.
+  4. **Cross‑Build Smoke Tests** – With `CGO_ENABLED=0` the workflow builds binaries for:
+     - `linux/amd64`: runs `./dendro --version` and `./dendro --version --json` to confirm basic functionality.
+     - `windows/amd64`: builds the Windows binary.
+
+### Maintainer On‑Demand Release Process (`.github/workflows/release.yml`)
+- Trigger: `workflow_dispatch` on the `main` branch.
+- Inputs:
+  - `version` (required) – The new tag value, e.g. `v0.1.0`.
+  - `prerelease` (optional) – Boolean flag to mark the release as pre‑release.
+- Validation:
+  - **Branch Guard** – Ensures the workflow runs only on `main`.
+  - **SemVer Regex** – Validates the `version` input against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`.
+  - **Duplicate‑Tag Protection** – Fails if the tag already exists.
+- Quality Gates (executed before tagging):
+  1. `gofmt -s`
+  2. `go vet ./...`
+  3. `go test -race -count=1 ./...`
+- Build & Smoke Tests:
+  - Cross‑build binaries for `linux/amd64` and `windows/amd64`.
+  - Smoke-test the Linux binary with `--version` and `--version --json` to verify embedded build metadata.
+- Tagging:
+  - Creates an annotated tag with the supplied `version` and pushes it to the repository.
+- Release Artifacts:
+  - `dendro-<version>-linux-amd64`
+  - `dendro-<version>-windows-amd64.exe`
+  - `dendro-<version>-source.tar.gz`
+  - `SHA256SUMS.txt` (checksum file for all artifacts)
+- Example CLI trigger:
+  ```bash
+  gh workflow run release.yml --ref main -f version=v0.1.0
+  # Optional for pre‑release:
+  gh workflow run release.yml --ref main -f version=v0.1.0 -f prerelease=true
+  ```
+
+## 5. Security & Configuration Hygiene
 
 Never commit personal/LAN hostnames, non‑default ports, local API keys (`.dendro.json`, `*.local.json`), or local AI assistant workspace rules (`AGENTS.md`, `GEMINI.md`, `.agent/`, `.agents/`).

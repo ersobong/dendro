@@ -21,7 +21,7 @@ This plan breaks Track 003 (GitHub Actions CI & On-Demand Release Pipeline) into
 ---
 
 ## Checkpoint 2: On-Demand Release Workflow & Documentation (`.github/workflows/release.yml`, `README.md`, `CONTRIBUTING.md`)
-- [ ] Create `.github/workflows/release.yml`:
+- [x] Create `.github/workflows/release.yml`:
   - Trigger via `workflow_dispatch` with `version` (required string) and `prerelease` (optional boolean, default `false`).
   - Set `permissions: contents: write`.
   - Enforce `github.ref == 'refs/heads/main'`, SemVer regex validation (`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`), and remote duplicate-tag checks.
@@ -30,6 +30,6 @@ This plan breaks Track 003 (GitHub Actions CI & On-Demand Release Pipeline) into
   - Build `dist/dendro-${VERSION}-linux-amd64` and `dist/dendro-${VERSION}-windows-amd64.exe` with `CGO_ENABLED=0 -trimpath -ldflags="-s -w -X dendro/internal/cli.Version=${VERSION} -X dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X dendro/internal/cli.Commit=${GITHUB_SHA::7} -X dendro/internal/cli.BuildDate=${BUILD_DATE}"`.
   - Create tracked-only source snapshot `dist/dendro-${VERSION}-source.tar.gz` via `git archive`.
   - Generate `dist/SHA256SUMS.txt` and publish the GitHub Release via `gh release create` with `--generate-notes` and all 4 artifacts attached.
-- [ ] Update `README.md` and `CONTRIBUTING.md` to document CI checks and how to cut an on-demand release (GitHub UI + `gh workflow run`).
-- [ ] Check off Track 003 items in `plan.md` and update status in `conductor/tracks.md`.
-- [ ] **Verification**: Validate YAML syntax, verify cross-compilation with `-ldflags` locally (`./bin/dendro --version`), verify `git archive` source snapshot contents, and confirm GitHub Actions CI passes on the PR.
+- [x] Update `README.md` and `CONTRIBUTING.md` to document CI checks and how to cut an on-demand release (GitHub UI + `gh workflow run`).
+- [x] Check off Track 003 items in `plan.md` and update status in `conductor/tracks.md`.
+- [x] **Verification**: Validate YAML syntax, verify cross-compilation with `-ldflags` locally (`./bin/dendro --version`), verify `git archive` source snapshot contents, and confirm GitHub Actions CI passes on the PR.
