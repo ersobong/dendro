@@ -2,7 +2,7 @@
 
 **Dendro (`dendro`)** is a lightweight, local-first CLI for **consultants, IT engineers, and security analysts** who need to drop onto a set of unfamiliar log files and start asking questions right away—without writing custom parsers, normalizing timestamps, setting up a SIEM/pipeline, or manually slicing files with `grep`, `awk`, and `jq`.
 
-Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. It ships as a single MIT-licensed Go binary (`go 1.26+`) with **zero external runtime dependencies** beyond an OpenAI-compatible LLM endpoint, and supports fully offline deterministic inspection via `--no-llm`.
+Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed Go binary with **zero external runtime dependencies** and supports fully offline deterministic inspection via `--no-llm`.
 
 *Named after **dendrochronology**—the science of reading rings in timber to reconstruct timelines of events.*
 
