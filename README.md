@@ -54,6 +54,20 @@ $ dendro chat <path>
 /version
 ```
 
+### Windows Event Logs (Exporting to JSONL)
+
+While native offline `.evtx` ingestion is planned (Track 004), you can analyze Windows Event Logs with `dendro` today by exporting them to JSONL in PowerShell (works in both Windows PowerShell 5.1 and PowerShell 7+):
+
+```powershell
+# Export from a live Windows channel (use an elevated prompt for Security)
+Get-WinEvent -LogName System -MaxEvents 1000 | ForEach-Object { [pscustomobject]@{ timestamp = $_.TimeCreated.ToUniversalTime().ToString("o"); level = $_.LevelDisplayName; service = $_.ProviderName; host = $_.MachineName; event_id = $_.Id; record_id = $_.RecordId; message = $_.Message } | ConvertTo-Json -Compress } | Set-Content -Path .\system-events.jsonl -Encoding utf8
+
+# Export from an offline .evtx file
+Get-WinEvent -Path .\Security.evtx | ForEach-Object { [pscustomobject]@{ timestamp = $_.TimeCreated.ToUniversalTime().ToString("o"); level = $_.LevelDisplayName; service = $_.ProviderName; host = $_.MachineName; event_id = $_.Id; record_id = $_.RecordId; message = $_.Message } | ConvertTo-Json -Compress } | Set-Content -Path .\security-events.jsonl -Encoding utf8
+```
+
+Then run `dendro inspect`, `dendro ask`, or `dendro chat` directly on the exported `.jsonl` file.
+
 ## Configuration & Precedence
 
 Dendro resolves configuration in the following order (highest precedence last):
