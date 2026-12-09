@@ -472,3 +472,145 @@ func TestReadRecordRFC3164RolloverModTime(t *testing.T) {
 		t.Fatalf("Expected timestamp year 2025 got %v", rec.Record.Timestamp)
 	}
 }
+
+func TestOpenSingleEVTXFile(t *testing.T) {
+	dir := t.TempDir()
+	t1 := time.Date(2026, 5, 10, 14, 30, 0, 123456700, time.UTC)
+	t2 := time.Date(2026, 5, 10, 14, 31, 0, 0, time.UTC)
+	t3 := time.Date(2026, 5, 10, 14, 32, 0, 0, time.UTC)
+
+	evtxPath := writeBinaryFile(t, dir, "Security.evtx", buildSyntheticEVTX(t, t1, t2, t3))
+	s, err := Open(evtxPath)
+	if err != nil {
+		t.Fatalf("Open single evtx failed: %v", err)
+	}
+	defer s.Close()
+
+	ov := s.Overview()
+	if ov.TotalFiles != 1 || ov.TotalLines != 3 {
+		t.Fatalf("unexpected overview counts: %+v", ov)
+	}
+	if ov.Files[0].Format != parser.FormatEVTX {
+		t.Fatalf("Format = %q, want %q", ov.Files[0].Format, parser.FormatEVTX)
+	}
+	if !ov.MinTimestamp.Equal(t1) || !ov.MaxTimestamp.Equal(t3) {
+		t.Fatalf("timestamps = [%v, %v], want [%v, %v]", ov.MinTimestamp, ov.MaxTimestamp, t1, t3)
+	}
+	if ov.SeverityCounts[parser.SeverityInfo] != 2 || ov.SeverityCounts[parser.SeverityWarn] != 1 {
+		t.Fatalf("unexpected SeverityCounts: %+v", ov.SeverityCounts)
+	}
+
+	entries := s.Entries()
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(entries))
+	}
+	if entries[0].ChunkOffset != 4096 || entries[1].ChunkOffset != 4096 || entries[2].ChunkOffset != 4096+65536 {
+		t.Fatalf("unexpected ChunkOffsets: %d, %d, %d", entries[0].ChunkOffset, entries[1].ChunkOffset, entries[2].ChunkOffset)
+	}
+	for i, e := range entries {
+		if e.LineNum != uint32(i+1) {
+			t.Fatalf("entry[%d].LineNum = %d, want %d", i, e.LineNum, i+1)
+		}
+	}
+
+	raw1, err := s.ReadRawLine(entries[1])
+	if err != nil {
+		t.Fatalf("ReadRawLine[1]: %v", err)
+	}
+	if !strings.Contains(raw1, "EventID=4625") || !strings.Contains(raw1, "Audit Failure") || !strings.Contains(raw1, "TargetUserName=bob") {
+		t.Fatalf("unexpected ReadRawLine[1]: %q", raw1)
+	}
+
+	rec2, err := s.ReadRecord(entries[2])
+	if err != nil {
+		t.Fatalf("ReadRecord[2]: %v", err)
+	}
+	if rec2.Record.Format != parser.FormatEVTX || rec2.RawLine != rec2.Record.Message {
+		t.Fatalf("unexpected ReadRecord[2]: %+v", rec2)
+	}
+	if got := fmt.Sprintf("%v", rec2.Record.Fields["event_id"]); got != "7045" {
+		t.Fatalf("event_id = %q, want 7045", got)
+	}
+	if got := fmt.Sprintf("%v", rec2.Record.Fields["ServiceInstall.ServiceName"]); got != "EvilSvc" {
+		t.Fatalf("ServiceName = %q, want EvilSvc", got)
+	}
+}
+
+func TestMixedDirectoryEVTXIntegration(t *testing.T) {
+	dir := t.TempDir()
+	t1 := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
+	t2 := time.Date(2026, 5, 10, 14, 31, 0, 0, time.UTC)
+	t3 := time.Date(2026, 5, 10, 14, 32, 0, 0, time.UTC)
+
+	writeBinaryFile(t, dir, "Security.evtx", buildSyntheticEVTX(t, t1, t2, t3))
+	writeSyslogRFC5424File(t, dir, "auth.log", []string{
+		"<38>1 2026-05-10T14:31:03Z linux01 sshd 2222 - - Failed password for bob from 10.0.0.55",
+	})
+	writeJSONLFile(t, dir, "app.jsonl", []map[string]interface{}{
+		{"timestamp": "2026-05-10T14:30:57Z", "level": "warn", "service": "auth-gw", "message": "upstream auth spike"},
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open mixed dir failed: %v", err)
+	}
+	defer s.Close()
+
+	ov := s.Overview()
+	if ov.TotalFiles != 3 || ov.FormatCounts[parser.FormatEVTX] != 1 {
+		t.Fatalf("unexpected mixed overview: %+v", ov)
+	}
+
+	qEq, err := s.Query(QueryFilter{FieldEquals: map[string]string{"event_id": "4625"}})
+	if err != nil || qEq.TotalMatches != 1 {
+		t.Fatalf("Query FieldEquals event_id=4625: total=%d err=%v", qEq.TotalMatches, err)
+	}
+	if qEq.Records[0].Record.Fields["IpAddress"] != "10.0.0.55" {
+		t.Fatalf("expected IpAddress 10.0.0.55, got %v", qEq.Records[0].Record.Fields["IpAddress"])
+	}
+
+	qContains, err := s.Query(QueryFilter{FieldContains: map[string]string{"keywords": "Audit Failure"}})
+	if err != nil || qContains.TotalMatches != 1 {
+		t.Fatalf("Query FieldContains keywords: total=%d err=%v", qContains.TotalMatches, err)
+	}
+
+	qSub, err := s.Query(QueryFilter{QuerySubstring: "EvilSvc"})
+	if err != nil || qSub.TotalMatches != 1 {
+		t.Fatalf("Query Substring EvilSvc: total=%d err=%v", qSub.TotalMatches, err)
+	}
+
+	aggID, err := s.Aggregate(AggregateRequest{
+		GroupBy: "field:event_id",
+		Filter:  QueryFilter{FilePattern: "*.evtx"},
+	})
+	if err != nil || aggID.TotalMatched != 3 || len(aggID.Buckets) != 3 {
+		t.Fatalf("Aggregate field:event_id failed: %+v err=%v", aggID, err)
+	}
+
+	aggKW, err := s.Aggregate(AggregateRequest{
+		GroupBy: "field:keywords",
+		Filter:  QueryFilter{FilePattern: "*.evtx"},
+	})
+	if err != nil || aggKW.TotalMatched != 3 {
+		t.Fatalf("Aggregate field:keywords failed: %+v err=%v", aggKW, err)
+	}
+
+	lineCtx, err := s.GetContext(ContextRequest{File: "Security.evtx", LineNum: 2, Before: 1, After: 1})
+	if err != nil {
+		t.Fatalf("GetContext line-range failed: %v", err)
+	}
+	if lineCtx.Target == nil || lineCtx.Target.LineNum != 2 || len(lineCtx.Records) != 3 {
+		t.Fatalf("unexpected lineCtx: target=%+v len=%d", lineCtx.Target, len(lineCtx.Records))
+	}
+
+	winCtx, err := s.GetContext(ContextRequest{Timestamp: t2, Window: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("GetContext window failed: %v", err)
+	}
+	if len(winCtx.Records) != 3 {
+		t.Fatalf("expected 3 correlated records within +/-5s, got %d", len(winCtx.Records))
+	}
+	if winCtx.Records[0].RelPath != "app.jsonl" || winCtx.Records[1].RelPath != "Security.evtx" || winCtx.Records[2].RelPath != "auth.log" {
+		t.Fatalf("unexpected correlation order: %s, %s, %s", winCtx.Records[0].RelPath, winCtx.Records[1].RelPath, winCtx.Records[2].RelPath)
+	}
+}

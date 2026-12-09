@@ -510,3 +510,87 @@ func TestEnrichWithLLMBudget_AllBatchesFail(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileAndEnrichEVTX_8KAnd64KBuckets(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := writeSchemaTestEVTX(t, dir, "Security.evtx")
+
+	st, err := store.Open(evtxPath)
+	if err != nil {
+		t.Fatalf("store.Open evtx failed: %v", err)
+	}
+	defer st.Close()
+
+	report := ProfileStore(st)
+	if report.TotalLines != 3 || report.SampledLines != 3 {
+		t.Fatalf("unexpected counts: total=%d sampled=%d", report.TotalLines, report.SampledLines)
+	}
+	if report.Formats[parser.FormatEVTX] != 1 {
+		t.Fatalf("expected FormatCounts[evtx]=1, got %+v", report.Formats)
+	}
+	for _, fname := range []string{"event_id", "event_record_id", "channel", "keywords", "TargetUserName", "IpAddress"} {
+		if _, ok := findField(report.DynamicFields, fname); !ok {
+			t.Fatalf("expected EVTX dynamic field %q in report.DynamicFields", fname)
+		}
+	}
+
+	for _, ctxWin := range []int{8192, 65536} {
+		budget := config.BudgetForContextWindow(ctxWin)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			bodyBytes, _ := io.ReadAll(r.Body)
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.Unmarshal(bodyBytes, &req)
+			var up string
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					up = m.Content
+				}
+			}
+			fieldHdr, sampleHdr := "Fields:\n", "\n\nSamples:\n"
+			if !strings.Contains(up, fieldHdr) {
+				fieldHdr, sampleHdr = "Dynamic fields:\n", "\n\nSample log lines:\n"
+			}
+			fIdx := strings.Index(up, fieldHdr)
+			sIdx := strings.Index(up, sampleHdr)
+			var sentFields []struct {
+				Name string `json:"name"`
+			}
+			if fIdx >= 0 && sIdx > fIdx {
+				_ = json.Unmarshal([]byte(up[fIdx+len(fieldHdr):sIdx]), &sentFields)
+			}
+			guesses := make(map[string]llmFieldGuess, len(sentFields))
+			for _, sf := range sentFields {
+				guesses[sf.Name] = llmFieldGuess{
+					InferredMeaning: "EVTX " + sf.Name,
+					SemanticType:    "string",
+					Confidence:      "high",
+					Evidence:        "evtx sample",
+				}
+			}
+			b, _ := json.Marshal(guesses)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, string(b))
+		}))
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b"})
+		out, err := EnrichWithLLMBudget(context.Background(), report, st.Samples(), client, budget)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("EnrichWithLLMBudget (ctx=%d) failed: %v", ctxWin, err)
+		}
+		if !out.LLMEnriched {
+			t.Fatalf("expected LLMEnriched=true for ctx=%d", ctxWin)
+		}
+		for _, fname := range []string{"event_id", "keywords", "TargetUserName", "IpAddress"} {
+			fp, ok := findField(out.DynamicFields, fname)
+			if !ok || fp.InferredBy != "llm" || fp.InferredMeaning != "EVTX "+fname {
+				t.Fatalf("ctx=%d field %q not enriched as expected: %+v (ok=%v)", ctxWin, fname, fp, ok)
+			}
+		}
+	}
+}
