@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"dendro/internal/evtxtest"
 	"dendro/internal/parser"
 )
 
@@ -479,7 +481,7 @@ func TestOpenSingleEVTXFile(t *testing.T) {
 	t2 := time.Date(2026, 5, 10, 14, 31, 0, 0, time.UTC)
 	t3 := time.Date(2026, 5, 10, 14, 32, 0, 0, time.UTC)
 
-	evtxPath := writeBinaryFile(t, dir, "Security.evtx", buildSyntheticEVTX(t, t1, t2, t3))
+	evtxPath := writeBinaryFile(t, dir, "Security.evtx", evtxtest.BuildSampleEVTXWithTimes(t1, t2, t3))
 	s, err := Open(evtxPath)
 	if err != nil {
 		t.Fatalf("Open single evtx failed: %v", err)
@@ -542,7 +544,7 @@ func TestMixedDirectoryEVTXIntegration(t *testing.T) {
 	t2 := time.Date(2026, 5, 10, 14, 31, 0, 0, time.UTC)
 	t3 := time.Date(2026, 5, 10, 14, 32, 0, 0, time.UTC)
 
-	writeBinaryFile(t, dir, "Security.evtx", buildSyntheticEVTX(t, t1, t2, t3))
+	writeBinaryFile(t, dir, "Security.evtx", evtxtest.BuildSampleEVTXWithTimes(t1, t2, t3))
 	writeSyslogRFC5424File(t, dir, "auth.log", []string{
 		"<38>1 2026-05-10T14:31:03Z linux01 sshd 2222 - - Failed password for bob from 10.0.0.55",
 	})
@@ -612,5 +614,151 @@ func TestMixedDirectoryEVTXIntegration(t *testing.T) {
 	}
 	if winCtx.Records[0].RelPath != "app.jsonl" || winCtx.Records[1].RelPath != "Security.evtx" || winCtx.Records[2].RelPath != "auth.log" {
 		t.Fatalf("unexpected correlation order: %s, %s, %s", winCtx.Records[0].RelPath, winCtx.Records[1].RelPath, winCtx.Records[2].RelPath)
+	}
+}
+
+func TestEVTX_CorruptPartialSalvagesValidRecords(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := writeBinaryFile(t, dir, "Security.evtx", evtxtest.BuildCorruptPartialEVTX())
+
+	s, err := Open(evtxPath)
+	if err != nil {
+		t.Fatalf("Open corrupt partial evtx failed: %v", err)
+	}
+	defer s.Close()
+
+	ov := s.Overview()
+	if ov.TotalLines != 2 {
+		t.Fatalf("TotalLines = %d, want 2 salvaged records", ov.TotalLines)
+	}
+	files := s.Files()
+	if len(files) != 1 || len(files[0].Warnings) == 0 {
+		t.Fatalf("expected non-empty warnings on partial corrupt evtx, got %+v", files)
+	}
+	origWarn := files[0].Warnings[0]
+	files[0].Warnings[0] = "mutated"
+	if s.Files()[0].Warnings[0] != origWarn {
+		t.Fatalf("Files() Warnings slice was not defensively cloned")
+	}
+}
+
+func TestEVTX_ZeroRecordNonFatal(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := writeBinaryFile(t, dir, "ZeroRecord.evtx", evtxtest.BuildZeroRecordEVTX())
+
+	s, err := Open(evtxPath)
+	if err != nil {
+		t.Fatalf("Open zero-record corrupt evtx failed: %v", err)
+	}
+	defer s.Close()
+
+	files := s.Files()
+	if len(files) != 1 {
+		t.Fatalf("len(Files) = %d, want 1", len(files))
+	}
+	if files[0].Format != parser.FormatEVTX || files[0].LineCount != 0 || len(files[0].Warnings) == 0 {
+		t.Fatalf("unexpected zero-record overview: %+v", files[0])
+	}
+}
+
+func TestEVTX_MixedDirIsolatesTruncatedHeader(t *testing.T) {
+	dir := t.TempDir()
+	truncPath := writeBinaryFile(t, dir, "Truncated.evtx", evtxtest.BuildTruncatedHeaderEVTX())
+	writeSyslogRFC5424File(t, dir, "auth.log", []string{
+		"<38>1 2026-05-10T14:31:03Z linux01 sshd 2222 - - Failed password for bob from 10.0.0.55",
+	})
+	writeJSONLFile(t, dir, "app.jsonl", []map[string]interface{}{
+		{"timestamp": "2026-05-10T14:30:57Z", "level": "warn", "service": "auth-gw", "message": "upstream auth spike"},
+	})
+
+	if _, err := Open(truncPath); err == nil {
+		t.Fatalf("expected single-file Open on truncated <4096-byte evtx to fail")
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open mixed dir with truncated evtx should succeed, got: %v", err)
+	}
+	defer s.Close()
+
+	ov := s.Overview()
+	if ov.TotalFiles != 3 || ov.TotalLines != 2 {
+		t.Fatalf("unexpected overview: %+v", ov)
+	}
+	var foundTrunc bool
+	for _, f := range s.Files() {
+		if f.RelPath == "Truncated.evtx" {
+			foundTrunc = true
+			if f.Format != parser.FormatEVTX || f.LineCount != 0 || len(f.Warnings) == 0 {
+				t.Fatalf("unexpected Truncated.evtx overview: %+v", f)
+			}
+		}
+	}
+	if !foundTrunc {
+		t.Fatalf("Truncated.evtx overview missing from Files()")
+	}
+}
+
+func TestEVTX_ReadAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := writeBinaryFile(t, dir, "Security.evtx", evtxtest.BuildSampleEVTX())
+
+	s, err := Open(evtxPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	entries := s.Entries()
+	if len(entries) == 0 {
+		t.Fatalf("expected non-empty entries")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if _, err := s.ReadRawLine(entries[0]); err == nil {
+		t.Fatalf("expected ReadRawLine after Close to return error")
+	}
+	if _, err := s.ReadRecord(entries[0]); err == nil {
+		t.Fatalf("expected ReadRecord after Close to return error")
+	}
+}
+
+func TestEVTX_MaxSamplesReservoirSampling(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := writeBinaryFile(t, dir, "Security.evtx", evtxtest.BuildSampleEVTX())
+
+	s, err := Open(evtxPath, StoreOptions{MaxSamples: 2})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+
+	if s.Overview().TotalLines != 3 {
+		t.Fatalf("TotalLines = %d, want 3", s.Overview().TotalLines)
+	}
+	if got := len(s.Samples()); got != 2 {
+		t.Fatalf("len(Samples) = %d, want 2", got)
+	}
+}
+
+func TestEVTX_InvalidByteOffsetRejected(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := writeBinaryFile(t, dir, "Security.evtx", evtxtest.BuildSampleEVTX())
+
+	s, err := Open(evtxPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+
+	base := s.Entries()[0]
+	for _, badOffset := range []int64{-1, int64(math.MaxUint32) + 1} {
+		bad := base
+		bad.ByteOffset = badOffset
+		if _, err := s.ReadRawLine(bad); err == nil {
+			t.Fatalf("expected ReadRawLine with ByteOffset=%d to fail", badOffset)
+		}
+		if _, err := s.ReadRecord(bad); err == nil {
+			t.Fatalf("expected ReadRecord with ByteOffset=%d to fail", badOffset)
+		}
 	}
 }

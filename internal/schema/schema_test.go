@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"dendro/internal/config"
+	"dendro/internal/evtxtest"
 	"dendro/internal/llm"
 	"dendro/internal/parser"
 	"dendro/internal/store"
@@ -513,7 +514,7 @@ func TestEnrichWithLLMBudget_AllBatchesFail(t *testing.T) {
 
 func TestProfileAndEnrichEVTX_8KAnd64KBuckets(t *testing.T) {
 	dir := t.TempDir()
-	evtxPath := writeSchemaTestEVTX(t, dir, "Security.evtx")
+	evtxPath := evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
 
 	st, err := store.Open(evtxPath)
 	if err != nil {
@@ -538,6 +539,9 @@ func TestProfileAndEnrichEVTX_8KAnd64KBuckets(t *testing.T) {
 		budget := config.BudgetForContextWindow(ctxWin)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			bodyBytes, _ := io.ReadAll(r.Body)
+			if len(bodyBytes) >= budget.MaxInputBytes {
+				t.Errorf("ctx=%d request body %d >= MaxInputBytes %d", ctxWin, len(bodyBytes), budget.MaxInputBytes)
+			}
 			var req struct {
 				Messages []struct {
 					Role    string `json:"role"`
@@ -591,6 +595,39 @@ func TestProfileAndEnrichEVTX_8KAnd64KBuckets(t *testing.T) {
 			if !ok || fp.InferredBy != "llm" || fp.InferredMeaning != "EVTX "+fname {
 				t.Fatalf("ctx=%d field %q not enriched as expected: %+v (ok=%v)", ctxWin, fname, fp, ok)
 			}
+		}
+	}
+}
+
+func TestProfileStore_MixedDirectoryWithEVTX(t *testing.T) {
+	dir := t.TempDir()
+	evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+	if err := os.WriteFile(filepath.Join(dir, "auth.log"), []byte("<38>1 2026-05-10T14:31:03Z linux01 sshd 2222 - - Failed password for bob from 10.0.0.55\n"), 0o644); err != nil {
+		t.Fatalf("write auth.log: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.jsonl"), []byte(`{"timestamp":"2026-05-10T14:30:57Z","level":"warn","service":"auth-gw","x_trace_id":"550e8400-e29b-41d4-a716-446655440000","message":"upstream auth spike"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write app.jsonl: %v", err)
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open mixed dir failed: %v", err)
+	}
+	defer st.Close()
+
+	report := ProfileStore(st)
+	if report.TotalLines != 5 {
+		t.Fatalf("TotalLines = %d, want 5", report.TotalLines)
+	}
+	if report.Formats[parser.FormatEVTX] != 1 || len(report.Formats) != 3 {
+		t.Fatalf("unexpected report.Formats: %+v", report.Formats)
+	}
+	if _, ok := findField(report.CanonicalFields, "service"); !ok {
+		t.Fatalf("expected canonical field service in report.CanonicalFields")
+	}
+	for _, fname := range []string{"event_id", "TargetUserName", "IpAddress", "x_trace_id"} {
+		if _, ok := findField(report.DynamicFields, fname); !ok {
+			t.Fatalf("expected dynamic field %q in report.DynamicFields", fname)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-package schema
+package evtxtest
 
 import (
 	"encoding/binary"
@@ -9,6 +9,14 @@ import (
 	"unicode/utf16"
 )
 
+// Default timestamps used by tests.
+var (
+	DefaultT1 = time.Date(2026, 5, 10, 14, 30, 0, 123456700, time.UTC)
+	DefaultT2 = time.Date(2026, 5, 10, 14, 31, 0, 0, time.UTC)
+	DefaultT3 = time.Date(2026, 5, 10, 14, 32, 0, 0, time.UTC)
+)
+
+// evtxTestAttr represents an attribute in the synthetic EVTX.
 type evtxTestAttr struct {
 	name     string
 	isSub    bool
@@ -18,12 +26,14 @@ type evtxTestAttr struct {
 	text     string
 }
 
+// evtxTestSub represents a sub-element in the synthetic EVTX.
 type evtxTestSub struct {
 	valType uint8
 	raw     []byte
 	binxml  func(base int) []byte
 }
 
+// evtxBinXMLWriter writes BinXML data.
 type evtxBinXMLWriter struct {
 	base       int
 	inTemplate bool
@@ -227,8 +237,8 @@ func evtxBuildNestedEventData(kv [][2]string) func(base int) []byte {
 	}
 }
 
-func buildSyntheticEVTX(t *testing.T, t1, t2, t3 time.Time) []byte {
-	t.Helper()
+// buildSyntheticEVTX builds a synthetic EVTX file with the given timestamps.
+func buildSyntheticEVTX(t1, t2, t3 time.Time) []byte {
 	hdr := make([]byte, 4096)
 	copy(hdr[0:8], []byte("ElfFile\x00"))
 
@@ -343,12 +353,55 @@ func buildSyntheticEVTX(t *testing.T, t1, t2, t3 time.Time) []byte {
 	return out
 }
 
-func writeSchemaTestEVTX(t *testing.T, dir, name string) string {
+// BuildSampleEVTXWithTimes returns a synthetic EVTX file with the given timestamps.
+func BuildSampleEVTXWithTimes(t1, t2, t3 time.Time) []byte {
+	return buildSyntheticEVTX(t1, t2, t3)
+}
+
+// BuildSampleEVTX returns a synthetic EVTX file with default timestamps.
+func BuildSampleEVTX() []byte {
+	return BuildSampleEVTXWithTimes(DefaultT1, DefaultT2, DefaultT3)
+}
+
+// BuildCorruptPartialEVTX returns a synthetic EVTX file with a corrupt chunk after valid records.
+func BuildCorruptPartialEVTX() []byte {
+	sample := BuildSampleEVTX()
+	badChunk := make([]byte, 65536)
+	copy(badChunk[0:8], []byte("BadChnk\x00"))
+	out := make([]byte, 0, 4096+65536+len(badChunk))
+	out = append(out, sample[:4096+65536]...)
+	out = append(out, badChunk...)
+	return out
+}
+
+// BuildZeroRecordEVTX returns a synthetic EVTX file with a corrupt chunk and no valid records.
+func BuildZeroRecordEVTX() []byte {
+	hdr := make([]byte, 4096)
+	copy(hdr[0:8], []byte("ElfFile\x00"))
+	newChunk := func() []byte {
+		c := make([]byte, 65536)
+		copy(c[0:8], []byte("BadChnk\x00"))
+		binary.LittleEndian.PutUint32(c[48:52], 512)
+		return c
+	}
+	chunk2 := newChunk()
+	out := make([]byte, 0, len(hdr)+len(chunk2))
+	out = append(out, hdr...)
+	out = append(out, chunk2...)
+	return out
+}
+
+// BuildTruncatedHeaderEVTX returns a truncated header (64 bytes).
+func BuildTruncatedHeaderEVTX() []byte {
+	b := make([]byte, 64)
+	copy(b[0:8], []byte("ElfFile\x00"))
+	return b
+}
+
+// WriteSampleEVTX writes a synthetic EVTX file to the given directory and returns the path.
+func WriteSampleEVTX(t *testing.T, dir, name string) string {
 	t.Helper()
-	t1 := time.Date(2026, 5, 10, 14, 30, 0, 123456700, time.UTC)
-	t2 := time.Date(2026, 5, 10, 14, 31, 0, 0, time.UTC)
-	t3 := time.Date(2026, 5, 10, 14, 32, 0, 0, time.UTC)
-	data := buildSyntheticEVTX(t, t1, t2, t3)
+	data := BuildSampleEVTX()
 	p := filepath.Join(dir, name)
 	if err := os.WriteFile(p, data, 0o644); err != nil {
 		t.Fatalf("write evtx: %v", err)

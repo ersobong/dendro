@@ -37,7 +37,7 @@ func (s *Store) ingestEVTXFile(idx int, path, relPath string, f *os.File, size i
 	}
 
 	var lineNum uint32
-	_, scanErr := evtx.ScanFile(f, size, func(ref evtx.RecordRef, ev *evtx.Event) error {
+	warnings, scanErr := evtx.ScanFile(f, size, func(ref evtx.RecordRef, ev *evtx.Event) error {
 		if lineNum == math.MaxUint32 {
 			return fmt.Errorf("line number overflow")
 		}
@@ -102,6 +102,10 @@ func (s *Store) ingestEVTXFile(idx int, path, relPath string, f *os.File, size i
 		return nil
 	})
 
+	if len(warnings) > 0 {
+		overview.Warnings = append(overview.Warnings, warnings...)
+	}
+
 	if scanErr != nil {
 		return overview, scanErr
 	}
@@ -109,6 +113,9 @@ func (s *Store) ingestEVTXFile(idx int, path, relPath string, f *os.File, size i
 }
 
 func readEVTXEventLocked(f *os.File, entry CompactEntry) (*evtx.Event, error) {
+	if entry.ByteOffset < 0 || entry.ByteOffset > math.MaxUint32 {
+		return nil, fmt.Errorf("evtx record byte offset %d out of uint32 range", entry.ByteOffset)
+	}
 	return evtx.ReadRecordAt(f, evtx.RecordRef{
 		ChunkOffset:  entry.ChunkOffset,
 		RecordOffset: uint32(entry.ByteOffset),

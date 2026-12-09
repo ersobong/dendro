@@ -40,6 +40,7 @@ type FileOverview struct {
 	MinTimestamp    time.Time
 	MaxTimestamp    time.Time
 	SeverityCounts  map[parser.Severity]int
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // LogRecord holds a parsed record and its raw line.
@@ -82,6 +83,11 @@ func (s *Store) Files() []FileOverview {
 				cloned[k] = v
 			}
 			out[i].SeverityCounts = cloned
+		}
+		if ov.Warnings != nil {
+			clonedWarnings := make([]string, len(ov.Warnings))
+			copy(clonedWarnings, ov.Warnings)
+			out[i].Warnings = clonedWarnings
 		}
 	}
 	return out
@@ -154,8 +160,11 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 	var discovered []discoveredFile
 
 	if !fi.IsDir() {
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("not a regular non-binary file: %s", absRoot)
+		}
 		evtxFile := isEVTXFile(absRoot)
-		if !fi.Mode().IsRegular() || (!evtxFile && isBinaryFile(absRoot)) {
+		if !evtxFile && isBinaryFile(absRoot) {
 			return nil, fmt.Errorf("not a regular non-binary file: %s", absRoot)
 		}
 		discovered = append(discovered, discoveredFile{path: absRoot, relPath: filepath.Base(absRoot), info: fi, isEVTX: evtxFile})
@@ -229,8 +238,12 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		if df.isEVTX {
 			overview, scanErr := store.ingestEVTXFile(idx, df.path, df.relPath, f, df.info.Size(), opt, rnd, headKeep, tailCap, &totalLines)
 			if scanErr != nil {
-				store.Close()
-				return nil, scanErr
+				if !fi.IsDir() {
+					store.Close()
+					return nil, scanErr
+				}
+				overview.Format = parser.FormatEVTX
+				overview.Warnings = append(overview.Warnings, scanErr.Error())
 			}
 			store.fileOverviews[idx] = overview
 			continue
