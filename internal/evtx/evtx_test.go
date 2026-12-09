@@ -15,8 +15,9 @@ import (
 // binxmlWriter and helper functions
 
 type binxmlWriter struct {
-	base int
-	buf  []byte
+	base       int
+	inTemplate bool
+	buf        []byte
 }
 
 func (w *binxmlWriter) curOffset() int {
@@ -78,14 +79,18 @@ type testAttr struct {
 	text     string
 }
 
-func (w *binxmlWriter) startElem(name string, attrs []testAttr, empty bool) {
+func (w *binxmlWriter) startElemDep(name string, attrs []testAttr, empty bool, depID uint16) {
 	if len(attrs) > 0 {
 		w.writeU8(0x41)
 	} else {
 		w.writeU8(0x01)
 	}
-	w.writeU16(0xffff) // depID
-	w.writeU32(0)      // dataSize
+	if w.inTemplate {
+		w.writeU16(depID)
+		w.writeU32(0) // dataSize
+	} else {
+		w.writeU32(0) // dataSize directly after token byte
+	}
 	w.writeInlineName(name)
 	if len(attrs) > 0 {
 		szPos := len(w.buf)
@@ -123,6 +128,10 @@ func (w *binxmlWriter) startElem(name string, attrs []testAttr, empty bool) {
 	} else {
 		w.writeU8(0x02)
 	}
+}
+
+func (w *binxmlWriter) startElem(name string, attrs []testAttr, empty bool) {
+	w.startElemDep(name, attrs, empty, 0xffff)
 }
 
 func (w *binxmlWriter) endElem() {
@@ -164,12 +173,16 @@ func writeTemplateInstance(w *binxmlWriter, tplID uint32, inlineTpl func(tw *bin
 		tplOff = uint32(w.curOffset() + 4)
 		w.writeU32(tplOff)
 		w.writeU32(0) // nextOffset
-		w.writeU32(tplID)
-		w.buf = append(w.buf, make([]byte, 16)...) // guid
+		// 24-byte header: nextOffset 4 + guid 16
+		guid := make([]byte, 16)
+		binary.LittleEndian.PutUint32(guid[0:4], tplID)
+		w.buf = append(w.buf, guid...)
 		dsPos := len(w.buf)
-		w.writeU32(0)
+		w.writeU32(0) // dataSize placeholder
 		bodyStart := len(w.buf)
-		inlineTpl(w)
+		tw := &binxmlWriter{base: w.curOffset(), inTemplate: true}
+		inlineTpl(tw)
+		w.buf = append(w.buf, tw.buf...)
 		w.patchU32(dsPos, uint32(len(w.buf)-bodyStart))
 	} else {
 		tplOff = backRefOffset
@@ -347,9 +360,9 @@ func writeSecurityTemplate(tw *binxmlWriter) {
 	tw.startElem("Computer", nil, false)
 	tw.writeSub(11, 0x01, false)
 	tw.endElem()
-	tw.startElem("Security", []testAttr{
+	tw.startElemDep("Security", []testAttr{
 		{name: "UserID", isSub: true, optional: true, subID: 12, valType: 0x13},
-	}, true)
+	}, true, 12)
 	tw.endElem() // System
 	tw.startElem("EventData", nil, false)
 	tw.writeSub(13, 0x21, false)
@@ -733,5 +746,246 @@ func TestScanFile_CorruptAndTruncatedChunksResilience(t *testing.T) {
 	wantIDs := []int{4624, 4625, 4688, 7045}
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("salvaged event IDs = %v, want %v", gotIDs, wantIDs)
+	}
+}
+
+func TestScanFile_HardcodedMSEVEN6WireBytes(t *testing.T) {
+	// Hand-constructed raw [MS-EVEN6] wire bytes (NOT using binxmlWriter):
+	// 4096-byte ElfFile header + 64 KiB ElfChnk chunk + 24-byte TemplateDef header +
+	// DependencyId inside template + nested 0x21 BinXml WITHOUT DependencyId.
+	chunk := make([]byte, ChunkSize)
+	copy(chunk[0:8], []byte(ChunkMagic))
+
+	recStart := 512
+	binary.LittleEndian.PutUint32(chunk[recStart:recStart+4], RecordMagic)
+	binary.LittleEndian.PutUint64(chunk[recStart+8:recStart+16], 77)
+	binary.LittleEndian.PutUint64(chunk[recStart+16:recStart+24], 0x01dcb2e8a0000000)
+
+	p := recStart + 24
+	putU8 := func(v byte) { chunk[p] = v; p++ }
+	putU16 := func(v uint16) { binary.LittleEndian.PutUint16(chunk[p:p+2], v); p += 2 }
+	putU32 := func(v uint32) { binary.LittleEndian.PutUint32(chunk[p:p+4], v); p += 4 }
+	putBytes := func(b []byte) { copy(chunk[p:p+len(b)], b); p += len(b) }
+	putInlineName := func(ascii string) {
+		putU32(uint32(p + 4))
+		putU32(0)
+		putU16(0)
+		putU16(uint16(len(ascii)))
+		for i := 0; i < len(ascii); i++ {
+			putU16(uint16(ascii[i]))
+		}
+		putU16(0)
+	}
+	putUTF16Str := func(ascii string) []byte {
+		b := make([]byte, len(ascii)*2)
+		for i := 0; i < len(ascii); i++ {
+			binary.LittleEndian.PutUint16(b[i*2:i*2+2], uint16(ascii[i]))
+		}
+		return b
+	}
+
+	putBytes([]byte{0x0f, 0x01, 0x01, 0x00})
+	putBytes([]byte{0x0c, 0x01})
+	putU32(0x11223344)
+	tplOff := p + 4
+	putU32(uint32(tplOff))
+
+	// 24-byte [MS-EVEN6] TemplateDef
+	putU32(0)
+	putBytes([]byte{0x44, 0x33, 0x22, 0x11, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8})
+	dataSizePos := p
+	putU32(0)
+	tplBodyStart := p
+
+	putBytes([]byte{0x0f, 0x01, 0x01, 0x00})
+	putU8(0x01)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("Event")
+	putU8(0x02)
+	putU8(0x01)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("System")
+	putU8(0x02)
+	putU8(0x41)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("Provider")
+	attrSzPos := p
+	putU32(0)
+	attrStart := p
+	putU8(0x06)
+	putInlineName("Name")
+	putBytes([]byte{0x0d, 0x00, 0x00, 0x01})
+	binary.LittleEndian.PutUint32(chunk[attrSzPos:attrSzPos+4], uint32(p-attrStart))
+	putU8(0x03)
+	putU8(0x01)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("EventID")
+	putU8(0x02)
+	putBytes([]byte{0x0d, 0x01, 0x00, 0x06})
+	putU8(0x04)
+	putU8(0x01)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("Channel")
+	putU8(0x02)
+	putBytes([]byte{0x0d, 0x02, 0x00, 0x01})
+	putU8(0x04)
+	putU8(0x01)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("Computer")
+	putU8(0x02)
+	putBytes([]byte{0x0d, 0x03, 0x00, 0x01})
+	putU8(0x04)
+	putU8(0x04) // </System>
+	putU8(0x01)
+	putU16(0xffff)
+	putU32(0)
+	putInlineName("EventData")
+	putU8(0x02)
+	putBytes([]byte{0x0d, 0x04, 0x00, 0x21})
+	putU8(0x04)
+	putU8(0x04)
+	putU8(0x00) // </Event> + EOF
+	binary.LittleEndian.PutUint32(chunk[dataSizePos:dataSizePos+4], uint32(p-tplBodyStart))
+
+	sub0 := putUTF16Str("WinVerify")
+	sub1 := []byte{0x16, 0x12} // 4630
+	sub2 := putUTF16Str("Security")
+	sub3 := putUTF16Str("HOST-RAW")
+
+	putU32(5)
+	putU16(uint16(len(sub0)))
+	putBytes([]byte{0x01, 0x00})
+	putU16(uint16(len(sub1)))
+	putBytes([]byte{0x06, 0x00})
+	putU16(uint16(len(sub2)))
+	putBytes([]byte{0x01, 0x00})
+	putU16(uint16(len(sub3)))
+	putBytes([]byte{0x01, 0x00})
+	sub4DescPos := p
+	putU16(0)
+	putBytes([]byte{0x21, 0x00})
+
+	putBytes(sub0)
+	putBytes(sub1)
+	putBytes(sub2)
+	putBytes(sub3)
+
+	// Sub 4: nested 0x21 BinXml fragment WITHOUT DependencyId
+	sub4Start := p
+	putBytes([]byte{0x0f, 0x01, 0x01, 0x00})
+	putU8(0x41)
+	putU32(0)
+	putInlineName("Data")
+	dAttrSzPos := p
+	putU32(0)
+	dAttrStart := p
+	putU8(0x06)
+	putInlineName("Name")
+	putBytes([]byte{0x05, 0x01})
+	putU16(4)
+	putBytes(putUTF16Str("User"))
+	binary.LittleEndian.PutUint32(chunk[dAttrSzPos:dAttrSzPos+4], uint32(p-dAttrStart))
+	putU8(0x02)
+	putBytes([]byte{0x05, 0x01})
+	putU16(5)
+	putBytes(putUTF16Str("admin"))
+	putU8(0x04)
+	putU8(0x00)
+	binary.LittleEndian.PutUint16(chunk[sub4DescPos:sub4DescPos+2], uint16(p-sub4Start))
+	putU8(0x00)
+
+	recSize := uint32((p + 4) - recStart)
+	binary.LittleEndian.PutUint32(chunk[recStart+4:recStart+8], recSize)
+	binary.LittleEndian.PutUint32(chunk[p:p+4], recSize)
+	binary.LittleEndian.PutUint32(chunk[48:52], uint32(recStart)+recSize)
+
+	img := append(buildFileHeader(), chunk...)
+	var got []*Event
+	warnings, err := ScanFile(bytes.NewReader(img), int64(len(img)), func(ref RecordRef, ev *Event) error {
+		got = append(got, ev)
+		return nil
+	})
+	if err != nil || len(warnings) != 0 || len(got) != 1 {
+		t.Fatalf("ScanFile got=%d warnings=%v err=%v", len(got), warnings, err)
+	}
+	ev := got[0]
+	if ev.EventID != 4630 || ev.RecordID != 77 || ev.Provider != "WinVerify" || ev.Channel != "Security" || ev.Computer != "HOST-RAW" || ev.EventData["User"] != "admin" {
+		t.Fatalf("unexpected raw-wire event: %+v", ev)
+	}
+}
+
+func TestHardening_AnsiUTF8_EmptyUserData_MultiPieceAttr(t *testing.T) {
+	chunk := newChunk()
+	pos := ChunkHeaderDataOffset
+	w := &binxmlWriter{base: pos + 24}
+	w.writeFragmentHeader()
+	writeTemplateInstance(w, 2002, func(tw *binxmlWriter) {
+		tw.writeFragmentHeader()
+		tw.startElem("Event", nil, false)
+		tw.startElem("System", nil, false)
+		tw.writeU8(0x41)
+		tw.writeU16(0xffff)
+		tw.writeU32(0)
+		tw.writeInlineName("Provider")
+		szPos := len(tw.buf)
+		tw.writeU32(0)
+		aStart := len(tw.buf)
+		tw.writeU8(0x06)
+		tw.writeInlineName("Name")
+		tw.writeU8(0x45)
+		tw.writeU8(0x01)
+		tw.writeU16(4)
+		tw.writeUTF16("pre-")
+		tw.writeSub(0, 0x01, false)
+		tw.writeU8(0x05)
+		tw.writeU8(0x01)
+		tw.writeU16(5)
+		tw.writeUTF16("-post")
+		tw.patchU32(szPos, uint32(len(tw.buf)-aStart))
+		tw.writeU8(0x03)
+		tw.startElem("EventID", nil, false)
+		tw.writeSub(1, 0x06, false)
+		tw.endElem()
+		tw.endElem()
+		tw.startElem("EventData", nil, false)
+		tw.startElem("Data", []testAttr{{name: "Name", text: "AnsiBad"}}, false)
+		tw.writeSub(2, 0x02, false)
+		tw.endElem()
+		tw.endElem()
+		tw.startElem("UserData", nil, true)
+		tw.endElem()
+		tw.writeU8(0x00)
+	}, 0, []subSpec{
+		{valType: 0x01, raw: encodeUTF16NoZ("mid")},
+		{valType: 0x06, raw: encodeU16(9001)},
+		{valType: 0x02, raw: []byte{'b', 'a', 'd', 0xff, 0xfe, 0x00}},
+	})
+	w.writeU8(0x00)
+	_ = appendRecordToChunk(chunk, pos, 201, 0, w.buf)
+
+	img := append(buildFileHeader(), chunk...)
+	var got []*Event
+	warnings, err := ScanFile(bytes.NewReader(img), int64(len(img)), func(ref RecordRef, ev *Event) error {
+		got = append(got, ev)
+		return nil
+	})
+	if err != nil || len(warnings) != 0 || len(got) != 1 {
+		t.Fatalf("ScanFile got=%d warnings=%v err=%v", len(got), warnings, err)
+	}
+	ev := got[0]
+	if ev.Provider != "pre-mid-post" {
+		t.Fatalf("multi-piece attr Provider = %q, want pre-mid-post", ev.Provider)
+	}
+	if ev.EventData["AnsiBad"] != "bad\uFFFD" {
+		t.Fatalf("sanitized AnsiBad = %q", ev.EventData["AnsiBad"])
+	}
+	if len(ev.UserData) != 0 {
+		t.Fatalf("empty <UserData/> should produce no UserData entries, got %+v", ev.UserData)
 	}
 }

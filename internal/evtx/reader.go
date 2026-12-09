@@ -86,27 +86,30 @@ func ScanFile(r io.ReaderAt, size int64, fn func(ref RecordRef, ev *Event) error
 			warnings = append(warnings, fmt.Sprintf("chunk at offset %d invalid magic", chunkOffset))
 			continue
 		}
-		freeSpaceOffset := int(binary.LittleEndian.Uint32(buf[48:52]))
-		if freeSpaceOffset < ChunkHeaderDataOffset {
-			warnings = append(warnings, fmt.Sprintf("chunk at offset %d invalid freeSpaceOffset %d", chunkOffset, freeSpaceOffset))
+		freeSpaceU32 := binary.LittleEndian.Uint32(buf[48:52])
+		if uint64(freeSpaceU32) < ChunkHeaderDataOffset {
+			warnings = append(warnings, fmt.Sprintf("chunk at offset %d invalid freeSpaceOffset %d", chunkOffset, freeSpaceU32))
 			continue
 		}
-		if freeSpaceOffset > len(buf) {
-			warnings = append(warnings, fmt.Sprintf("chunk at offset %d freeSpaceOffset %d exceeds chunk length %d", chunkOffset, freeSpaceOffset, len(buf)))
-			freeSpaceOffset = len(buf)
+		freeSpaceOffset := len(buf)
+		if uint64(freeSpaceU32) > uint64(len(buf)) {
+			warnings = append(warnings, fmt.Sprintf("chunk at offset %d freeSpaceOffset %d exceeds chunk length %d", chunkOffset, freeSpaceU32, len(buf)))
+		} else {
+			freeSpaceOffset = int(freeSpaceU32)
 		}
 
 		templates := make(map[uint32]*templateDef)
 		pos := ChunkHeaderDataOffset
 		for pos+28 <= freeSpaceOffset {
 			magic := binary.LittleEndian.Uint32(buf[pos : pos+4])
-			recSize := binary.LittleEndian.Uint32(buf[pos+4 : pos+8])
-			if magic != RecordMagic || recSize < 28 || pos+int(recSize) > freeSpaceOffset {
+			recSizeU32 := binary.LittleEndian.Uint32(buf[pos+4 : pos+8])
+			if magic != RecordMagic || recSizeU32 < 28 || uint64(recSizeU32) > uint64(freeSpaceOffset-pos) {
 				warnings = append(warnings, fmt.Sprintf("corrupt record framing at offset %d", chunkOffset+int64(pos)))
 				break
 			}
-			trailingSize := binary.LittleEndian.Uint32(buf[pos+int(recSize)-4 : pos+int(recSize)])
-			if trailingSize != recSize {
+			recSize := int(recSizeU32)
+			trailingSize := binary.LittleEndian.Uint32(buf[pos+recSize-4 : pos+recSize])
+			if trailingSize != recSizeU32 {
 				warnings = append(warnings, fmt.Sprintf("record trailing size mismatch at offset %d", chunkOffset+int64(pos)))
 				break
 			}
@@ -116,21 +119,21 @@ func ScanFile(r io.ReaderAt, size int64, fn func(ref RecordRef, ev *Event) error
 			ref := RecordRef{
 				ChunkOffset:    chunkOffset,
 				RecordOffset:   uint32(pos),
-				RecordSize:     recSize,
+				RecordSize:     recSizeU32,
 				EventRecordID:  eventRecordID,
 				WrittenTime:    writtenTime,
 				HasWrittenTime: hasWritten,
 			}
-			root, derr := decodeBinXML(buf, pos+24, pos+int(recSize)-4, templates)
+			root, derr := decodeBinXML(buf, pos+24, pos+recSize-4, templates)
 			if derr != nil {
 				warnings = append(warnings, fmt.Sprintf("binxml decode error at offset %d (record %d): %v", chunkOffset+int64(pos), eventRecordID, derr))
-				pos += int(recSize)
+				pos += recSize
 				continue
 			}
 			ev, perr := eventFromXML(root, ref)
 			if perr != nil {
 				warnings = append(warnings, fmt.Sprintf("event build error at offset %d (record %d): %v", chunkOffset+int64(pos), eventRecordID, perr))
-				pos += int(recSize)
+				pos += recSize
 				continue
 			}
 			if fn != nil {
@@ -138,7 +141,7 @@ func ScanFile(r io.ReaderAt, size int64, fn func(ref RecordRef, ev *Event) error
 					return warnings, cerr
 				}
 			}
-			pos += int(recSize)
+			pos += recSize
 		}
 	}
 	return warnings, nil
@@ -151,10 +154,10 @@ func ReadRecordAt(r io.ReaderAt, ref RecordRef) (*Event, error) {
 	if ref.ChunkOffset < FileHeaderSize {
 		return nil, fmt.Errorf("evtx: invalid chunk offset %d", ref.ChunkOffset)
 	}
-	if ref.RecordOffset < ChunkHeaderDataOffset {
+	if uint64(ref.RecordOffset) < ChunkHeaderDataOffset {
 		return nil, fmt.Errorf("evtx: invalid record offset %d", ref.RecordOffset)
 	}
-	if ref.RecordSize < 28 || int(ref.RecordOffset)+int(ref.RecordSize) > ChunkSize {
+	if ref.RecordSize < 28 || uint64(ref.RecordOffset)+uint64(ref.RecordSize) > ChunkSize {
 		return nil, fmt.Errorf("evtx: invalid record size %d at offset %d", ref.RecordSize, ref.RecordOffset)
 	}
 	buf := make([]byte, ChunkSize)
@@ -169,11 +172,11 @@ func ReadRecordAt(r io.ReaderAt, ref RecordRef) (*Event, error) {
 	if !bytes.Equal(buf[:8], []byte(ChunkMagic)) {
 		return nil, fmt.Errorf("evtx: invalid chunk magic at %d", ref.ChunkOffset)
 	}
-	start := int(ref.RecordOffset)
-	end := start + int(ref.RecordSize)
-	if end > len(buf) {
+	if uint64(ref.RecordOffset)+uint64(ref.RecordSize) > uint64(len(buf)) {
 		return nil, fmt.Errorf("evtx: record exceeds chunk bounds")
 	}
+	start := int(ref.RecordOffset)
+	end := start + int(ref.RecordSize)
 	if binary.LittleEndian.Uint32(buf[start:start+4]) != RecordMagic {
 		return nil, fmt.Errorf("evtx: invalid record magic")
 	}

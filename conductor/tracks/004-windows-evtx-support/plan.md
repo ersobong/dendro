@@ -10,7 +10,7 @@ This plan breaks Track 004 (Offline Windows Event Log `.evtx` Support) into 3 se
 - [x] Create `internal/evtx/binxml.go` implementing the `BinXml` token decoder: fragments, elements, attributes, text/entity nodes, chunk-scoped template definitions & instances, substitution arrays (including `NullType` `0x00` and nested `BinXml` `0x21` substitutions), and value types (UTF-16LE, ANSI, ints, hex ints, floats, booleans, binary blobs, GUID, SID, `FILETIME`, `SYSTEMTIME`, arrays).
 - [x] Create `internal/evtx/record.go` providing structured `Event` extraction (`System`, `EventData`, `UserData`), `RecordRef` (`ChunkOffset`, `RecordOffset`, `RecordSize`) for random-access `ReadAt` decoding, `System.Keywords` audit-bit decoding (`0x0010000000000000` -> `Audit Failure`, `0x0020000000000000` -> `Audit Success`), and mapping to `parser.LogRecord` (canonical `Timestamp`, `Severity`, `Service`, `Host`, `PID`, synthesized UTF-8 `Message`/`Raw`, and dynamic `Fields`).
 - [x] Create `internal/evtx/evtx_test.go` with a deterministic synthetic `.evtx` binary fixture builder testing Security (`4624`/`4625` with `Audit Success`/`Audit Failure` keywords, `4688`), System (`7045`), GUID/SID/UTF-16LE/nested `BinXml`/`NullType` value decoding, `FILETIME` sentinel guards, random-access `ReadAt` decoding, and corrupt/truncated chunk resilience.
-- [ ] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./internal/evtx/... && go test -v -count=1 ./internal/evtx/...`
+- [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./internal/evtx/... && go test -v -count=1 ./internal/evtx/...`
 
 ---
 

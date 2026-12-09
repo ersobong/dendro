@@ -188,7 +188,7 @@ func eventFromXML(root *xmlNode, ref RecordRef) (*Event, error) {
 		}
 	}
 
-	if udNode := evNode.child("UserData"); udNode != nil {
+	if udNode := evNode.child("UserData"); udNode != nil && (len(udNode.Children) > 0 || strings.TrimSpace(udNode.textContent()) != "") {
 		ev.UserData = make(map[string]string)
 		var flatten func(n *xmlNode, prefix string)
 		flatten = func(n *xmlNode, prefix string) {
@@ -218,7 +218,12 @@ func eventFromXML(root *xmlNode, ref RecordRef) (*Event, error) {
 				flatten(c, nextPrefix)
 			}
 		}
-		flatten(udNode, "")
+		if len(udNode.Children) == 0 {
+			ev.UserDataOrder = append(ev.UserDataOrder, "UserData")
+			ev.UserData["UserData"] = udNode.textContent()
+		} else {
+			flatten(udNode, "")
+		}
 	}
 
 	return ev, nil
@@ -254,6 +259,7 @@ func (e *Event) Summary() string {
 }
 
 func collapseSpaces(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
 	return strings.Join(strings.Fields(s), " ")
 }
 
