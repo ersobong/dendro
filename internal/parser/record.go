@@ -12,6 +12,7 @@ const (
 	FormatSyslog3164 = "syslog_rfc3164"
 	FormatText       = "text"
 	FormatUnknown    = "unknown"
+	FormatEVTX       = "evtx"
 )
 
 // Severity represents a normalized log severity level.
