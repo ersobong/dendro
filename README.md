@@ -54,6 +54,22 @@ $ dendro chat <path>
 /version
 ```
 
+### Windows Event Logs (Exporting to JSONL)
+
+While native offline `.evtx` ingestion is planned (Track 004), you can analyze Windows Event Logs with `dendro` today by exporting them to BOM-free UTF-8 JSONL in PowerShell (works in both Windows PowerShell 5.1 and PowerShell 7+):
+
+```powershell
+# Export from a live Windows channel (use an elevated prompt for Security)
+$lines = Get-WinEvent -LogName System -MaxEvents 1000 | ForEach-Object { [pscustomobject]@{ timestamp = $(if ($_.TimeCreated) { $_.TimeCreated.ToUniversalTime().ToString("o") }); level = $(switch ($_.Level) { 1 { 'FATAL' } 2 { 'ERROR' } 3 { 'WARN' } 5 { 'DEBUG' } 0 { 'INFO' } 4 { 'INFO' } default { $_.LevelDisplayName } }); service = $_.ProviderName; host = $_.MachineName; pid = $_.ProcessId; event_id = $_.Id; record_id = $_.RecordId; message = $_.Message } | ConvertTo-Json -Compress }
+[System.IO.File]::WriteAllLines((Join-Path $PWD 'system-events.jsonl'), [string[]]@($lines), [System.Text.UTF8Encoding]::new($false))
+
+# Export from an offline .evtx file (add -MaxEvents N for very large files; message may be null if provider DLLs are absent)
+$lines = Get-WinEvent -Path .\Security.evtx | ForEach-Object { [pscustomobject]@{ timestamp = $(if ($_.TimeCreated) { $_.TimeCreated.ToUniversalTime().ToString("o") }); level = $(switch ($_.Level) { 1 { 'FATAL' } 2 { 'ERROR' } 3 { 'WARN' } 5 { 'DEBUG' } 0 { 'INFO' } 4 { 'INFO' } default { $_.LevelDisplayName } }); service = $_.ProviderName; host = $_.MachineName; pid = $_.ProcessId; event_id = $_.Id; record_id = $_.RecordId; message = $_.Message } | ConvertTo-Json -Compress }
+[System.IO.File]::WriteAllLines((Join-Path $PWD 'security-events.jsonl'), [string[]]@($lines), [System.Text.UTF8Encoding]::new($false))
+```
+
+Then run `dendro inspect`, `dendro ask`, or `dendro chat` directly on the exported `.jsonl` file.
+
 ## Configuration & Precedence
 
 Dendro resolves configuration in the following order (highest precedence last):
