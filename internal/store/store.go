@@ -26,6 +26,7 @@ type CompactEntry struct {
 	TimestampNano  int64
 	Severity       parser.Severity
 	IsContinuation bool
+	ChunkOffset    int64
 }
 
 // FileOverview holds per-file statistics.
@@ -39,6 +40,7 @@ type FileOverview struct {
 	MinTimestamp    time.Time
 	MaxTimestamp    time.Time
 	SeverityCounts  map[parser.Severity]int
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // LogRecord holds a parsed record and its raw line.
@@ -62,6 +64,7 @@ type Store struct {
 	closed        bool
 	files         []*os.File
 	modTimes      []time.Time
+	isEVTX        []bool
 	fileOverviews []FileOverview
 	entries       []CompactEntry
 	samples       []LogRecord
@@ -80,6 +83,11 @@ func (s *Store) Files() []FileOverview {
 				cloned[k] = v
 			}
 			out[i].SeverityCounts = cloned
+		}
+		if ov.Warnings != nil {
+			clonedWarnings := make([]string, len(ov.Warnings))
+			copy(clonedWarnings, ov.Warnings)
+			out[i].Warnings = clonedWarnings
 		}
 	}
 	return out
@@ -147,14 +155,19 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		path    string
 		relPath string
 		info    os.FileInfo
+		isEVTX  bool
 	}
 	var discovered []discoveredFile
 
 	if !fi.IsDir() {
-		if !fi.Mode().IsRegular() || isBinaryFile(absRoot) {
+		if !fi.Mode().IsRegular() {
 			return nil, fmt.Errorf("not a regular non-binary file: %s", absRoot)
 		}
-		discovered = append(discovered, discoveredFile{path: absRoot, relPath: filepath.Base(absRoot), info: fi})
+		evtxFile := isEVTXFile(absRoot)
+		if !evtxFile && isBinaryFile(absRoot) {
+			return nil, fmt.Errorf("not a regular non-binary file: %s", absRoot)
+		}
+		discovered = append(discovered, discoveredFile{path: absRoot, relPath: filepath.Base(absRoot), info: fi, isEVTX: evtxFile})
 	} else {
 		err = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -173,14 +186,18 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 			if err != nil {
 				return err
 			}
-			if !info.Mode().IsRegular() || isBinaryFile(path) {
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			evtxFile := isEVTXFile(path)
+			if !evtxFile && isBinaryFile(path) {
 				return nil
 			}
 			rel, err := filepath.Rel(absRoot, path)
 			if err != nil {
 				return err
 			}
-			discovered = append(discovered, discoveredFile{path: path, relPath: filepath.ToSlash(filepath.Clean(rel)), info: info})
+			discovered = append(discovered, discoveredFile{path: path, relPath: filepath.ToSlash(filepath.Clean(rel)), info: info, isEVTX: evtxFile})
 			return nil
 		})
 		if err != nil {
@@ -202,6 +219,7 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 	}
 	store.files = make([]*os.File, len(discovered))
 	store.modTimes = make([]time.Time, len(discovered))
+	store.isEVTX = make([]bool, len(discovered))
 
 	rnd := rand.New(rand.NewSource(42))
 	headKeep := opt.MaxSamples / 4
@@ -216,6 +234,20 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		}
 		store.files[idx] = f
 		store.modTimes[idx] = df.info.ModTime()
+		store.isEVTX[idx] = df.isEVTX
+		if df.isEVTX {
+			overview, scanErr := store.ingestEVTXFile(idx, df.path, df.relPath, f, df.info.Size(), opt, rnd, headKeep, tailCap, &totalLines)
+			if scanErr != nil {
+				if !fi.IsDir() {
+					store.Close()
+					return nil, scanErr
+				}
+				overview.Format = parser.FormatEVTX
+				overview.Warnings = append(overview.Warnings, scanErr.Error())
+			}
+			store.fileOverviews[idx] = overview
+			continue
+		}
 		overview := FileOverview{FileID: uint16(idx), Path: df.path, RelPath: df.relPath, SeverityCounts: map[parser.Severity]int{}}
 		store.fileOverviews[idx] = overview
 
@@ -349,17 +381,7 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 	return store, nil
 }
 
-// ReadRawLine reads the raw line for a CompactEntry.
-func (s *Store) ReadRawLine(entry CompactEntry) (string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return "", errors.New("store closed")
-	}
-	if int(entry.FileID) >= len(s.files) {
-		return "", fmt.Errorf("invalid FileID %d", entry.FileID)
-	}
-	f := s.files[entry.FileID]
+func readTextLineLocked(f *os.File, entry CompactEntry) (string, error) {
 	if entry.ByteLen == 0 {
 		return "", nil
 	}
@@ -377,9 +399,48 @@ func (s *Store) ReadRawLine(entry CompactEntry) (string, error) {
 	return string(buf), nil
 }
 
+// ReadRawLine reads the raw line for a CompactEntry.
+func (s *Store) ReadRawLine(entry CompactEntry) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return "", errors.New("store closed")
+	}
+	if int(entry.FileID) >= len(s.files) {
+		return "", fmt.Errorf("invalid FileID %d", entry.FileID)
+	}
+	f := s.files[entry.FileID]
+	if s.isEVTX[entry.FileID] {
+		ev, err := readEVTXEventLocked(f, entry)
+		if err != nil {
+			return "", err
+		}
+		return ev.Summary(), nil
+	}
+	return readTextLineLocked(f, entry)
+}
+
 // ReadRecord reads and parses a CompactEntry.
 func (s *Store) ReadRecord(entry CompactEntry) (LogRecord, error) {
-	raw, err := s.ReadRawLine(entry)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return LogRecord{}, errors.New("store closed")
+	}
+	if int(entry.FileID) >= len(s.files) {
+		return LogRecord{}, fmt.Errorf("invalid FileID %d", entry.FileID)
+	}
+	f := s.files[entry.FileID]
+	ov := s.fileOverviews[entry.FileID]
+	if s.isEVTX[entry.FileID] {
+		ev, err := readEVTXEventLocked(f, entry)
+		if err != nil {
+			return LogRecord{}, err
+		}
+		rec := ev.ToParsedRecord()
+		return LogRecord{FileID: entry.FileID, FilePath: ov.Path, RelPath: ov.RelPath, LineNum: entry.LineNum, RawLine: rec.Message, Record: rec}, nil
+	}
+	raw, err := readTextLineLocked(f, entry)
 	if err != nil {
 		return LogRecord{}, err
 	}
@@ -394,7 +455,7 @@ func (s *Store) ReadRecord(entry CompactEntry) (LogRecord, error) {
 			rec.Severity = entry.Severity
 		}
 	}
-	return LogRecord{FileID: entry.FileID, FilePath: s.fileOverviews[entry.FileID].Path, RelPath: s.fileOverviews[entry.FileID].RelPath, LineNum: entry.LineNum, RawLine: raw, Record: rec}, nil
+	return LogRecord{FileID: entry.FileID, FilePath: ov.Path, RelPath: ov.RelPath, LineNum: entry.LineNum, RawLine: raw, Record: rec}, nil
 }
 
 // dominantKey returns the key with highest count, tie-breaking lexicographically.

@@ -15,11 +15,11 @@ This plan breaks Track 004 (Offline Windows Event Log `.evtx` Support) into 3 se
 ---
 
 ## Checkpoint 2: Store Format-Adapter & Mixed-Directory Integration (`internal/store`, `internal/schema`)
-- [ ] Update `internal/store` (`store.go`, `query.go`, `query_eval.go`) to detect `.evtx` files by 8-byte `ElfFile\x00` magic header **before** `isBinaryFile` during `store.Open` (both single `.evtx` files and recursive mixed directories alongside JSONL/syslog/text files).
-- [ ] Implement `.evtx` indexing and random-access record retrieval in `internal/store` preserving `ChunkOffset` alongside `RecordOffset`/`RecordSize` via `os.File.ReadAt`, assigning 1-based sequential record numbers to `LineNum` (`[Security.evtx:42]`), returning the synthesized single-line UTF-8 summary from `ReadRawLine` and `ReadRecord`, and preserving `event_record_id`, `keywords`, and all `EventData`/`UserData` fields.
-- [ ] Verify `internal/schema.ProfileStore` and `EnrichWithLLMBudget` profile `.evtx` dynamic fields (`event_id`, `channel`, `keywords`, `TargetUserName`, `IpAddress`, etc.) cleanly under both 8K and 64K budgets.
-- [ ] Add integration tests in `internal/store/store_test.go` and `internal/schema/schema_test.go` covering single `.evtx` ingestion, mixed `.evtx` + syslog/JSONL directories, `Query` (`field_equals` on `event_id` and `field_contains` on `keywords`), `Aggregate` (`group_by: "field:event_id"` and `"field:keywords"`), and `GetContext(ContextRequest)` (both line-range neighbor mode and cross-file UTC time-window correlation).
-- [ ] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && go test -v -count=1 ./internal/store/... ./internal/schema/...`
+- [x] Update `internal/store` (`store.go`, `query.go`, `query_eval.go`) to detect `.evtx` files by 8-byte `ElfFile\x00` magic header **before** `isBinaryFile` during `store.Open` (both single `.evtx` files and recursive mixed directories alongside JSONL/syslog/text files).
+- [x] Implement `.evtx` indexing and random-access record retrieval in `internal/store` preserving `ChunkOffset` alongside `RecordOffset`/`RecordSize` via `os.File.ReadAt`, assigning 1-based sequential record numbers to `LineNum` (`[Security.evtx:42]`), returning the synthesized single-line UTF-8 summary from `ReadRawLine` and `ReadRecord`, and preserving `event_record_id`, `keywords`, and all `EventData`/`UserData` fields.
+- [x] Verify `internal/schema.ProfileStore` and `EnrichWithLLMBudget` profile `.evtx` dynamic fields (`event_id`, `channel`, `keywords`, `TargetUserName`, `IpAddress`, etc.) cleanly under both 8K and 64K budgets.
+- [x] Add integration tests in `internal/store/store_test.go` and `internal/schema/schema_test.go` covering single `.evtx` ingestion, mixed `.evtx` + syslog/JSONL directories, `Query` (`field_equals` on `event_id` and `field_contains` on `keywords`), `Aggregate` (`group_by: "field:event_id"` and `"field:keywords"`), and `GetContext(ContextRequest)` (both line-range neighbor mode and cross-file UTC time-window correlation).
+- [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && go test -v -count=1 ./internal/store/... ./internal/schema/...`
 
 ---
 

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"dendro/internal/config"
+	"dendro/internal/evtxtest"
 	"dendro/internal/llm"
 	"dendro/internal/parser"
 	"dendro/internal/store"
@@ -507,6 +508,126 @@ func TestEnrichWithLLMBudget_AllBatchesFail(t *testing.T) {
 	for i, f := range out.DynamicFields {
 		if f.InferredBy != "deterministic" || f.InferredMeaning != fmt.Sprintf("baseline_%02d", i+1) {
 			t.Errorf("field %s lost deterministic baseline: %+v", f.Name, f)
+		}
+	}
+}
+
+func TestProfileAndEnrichEVTX_8KAnd64KBuckets(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+
+	st, err := store.Open(evtxPath)
+	if err != nil {
+		t.Fatalf("store.Open evtx failed: %v", err)
+	}
+	defer st.Close()
+
+	report := ProfileStore(st)
+	if report.TotalLines != 3 || report.SampledLines != 3 {
+		t.Fatalf("unexpected counts: total=%d sampled=%d", report.TotalLines, report.SampledLines)
+	}
+	if report.Formats[parser.FormatEVTX] != 1 {
+		t.Fatalf("expected FormatCounts[evtx]=1, got %+v", report.Formats)
+	}
+	for _, fname := range []string{"event_id", "event_record_id", "channel", "keywords", "TargetUserName", "IpAddress"} {
+		if _, ok := findField(report.DynamicFields, fname); !ok {
+			t.Fatalf("expected EVTX dynamic field %q in report.DynamicFields", fname)
+		}
+	}
+
+	for _, ctxWin := range []int{8192, 65536} {
+		budget := config.BudgetForContextWindow(ctxWin)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			bodyBytes, _ := io.ReadAll(r.Body)
+			if len(bodyBytes) >= budget.MaxInputBytes {
+				t.Errorf("ctx=%d request body %d >= MaxInputBytes %d", ctxWin, len(bodyBytes), budget.MaxInputBytes)
+			}
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.Unmarshal(bodyBytes, &req)
+			var up string
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					up = m.Content
+				}
+			}
+			fieldHdr, sampleHdr := "Fields:\n", "\n\nSamples:\n"
+			if !strings.Contains(up, fieldHdr) {
+				fieldHdr, sampleHdr = "Dynamic fields:\n", "\n\nSample log lines:\n"
+			}
+			fIdx := strings.Index(up, fieldHdr)
+			sIdx := strings.Index(up, sampleHdr)
+			var sentFields []struct {
+				Name string `json:"name"`
+			}
+			if fIdx >= 0 && sIdx > fIdx {
+				_ = json.Unmarshal([]byte(up[fIdx+len(fieldHdr):sIdx]), &sentFields)
+			}
+			guesses := make(map[string]llmFieldGuess, len(sentFields))
+			for _, sf := range sentFields {
+				guesses[sf.Name] = llmFieldGuess{
+					InferredMeaning: "EVTX " + sf.Name,
+					SemanticType:    "string",
+					Confidence:      "high",
+					Evidence:        "evtx sample",
+				}
+			}
+			b, _ := json.Marshal(guesses)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}]}`, string(b))
+		}))
+
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "granite4.2:3b"})
+		out, err := EnrichWithLLMBudget(context.Background(), report, st.Samples(), client, budget)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("EnrichWithLLMBudget (ctx=%d) failed: %v", ctxWin, err)
+		}
+		if !out.LLMEnriched {
+			t.Fatalf("expected LLMEnriched=true for ctx=%d", ctxWin)
+		}
+		for _, fname := range []string{"event_id", "keywords", "TargetUserName", "IpAddress"} {
+			fp, ok := findField(out.DynamicFields, fname)
+			if !ok || fp.InferredBy != "llm" || fp.InferredMeaning != "EVTX "+fname {
+				t.Fatalf("ctx=%d field %q not enriched as expected: %+v (ok=%v)", ctxWin, fname, fp, ok)
+			}
+		}
+	}
+}
+
+func TestProfileStore_MixedDirectoryWithEVTX(t *testing.T) {
+	dir := t.TempDir()
+	evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+	if err := os.WriteFile(filepath.Join(dir, "auth.log"), []byte("<38>1 2026-05-10T14:31:03Z linux01 sshd 2222 - - Failed password for bob from 10.0.0.55\n"), 0o644); err != nil {
+		t.Fatalf("write auth.log: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.jsonl"), []byte(`{"timestamp":"2026-05-10T14:30:57Z","level":"warn","service":"auth-gw","x_trace_id":"550e8400-e29b-41d4-a716-446655440000","message":"upstream auth spike"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write app.jsonl: %v", err)
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open mixed dir failed: %v", err)
+	}
+	defer st.Close()
+
+	report := ProfileStore(st)
+	if report.TotalLines != 5 {
+		t.Fatalf("TotalLines = %d, want 5", report.TotalLines)
+	}
+	if report.Formats[parser.FormatEVTX] != 1 || len(report.Formats) != 3 {
+		t.Fatalf("unexpected report.Formats: %+v", report.Formats)
+	}
+	if _, ok := findField(report.CanonicalFields, "service"); !ok {
+		t.Fatalf("expected canonical field service in report.CanonicalFields")
+	}
+	for _, fname := range []string{"event_id", "TargetUserName", "IpAddress", "x_trace_id"} {
+		if _, ok := findField(report.DynamicFields, fname); !ok {
+			t.Fatalf("expected dynamic field %q in report.DynamicFields", fname)
 		}
 	}
 }
