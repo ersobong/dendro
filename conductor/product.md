@@ -10,8 +10,8 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
 ---
 
 ## 2. Target Audience & Use Cases
-- **Developers & SREs debugging incidents**: Quickly correlate events across multiple log files (e.g., application JSONL logs + system `/var/log/syslog` files) within a specific time window.
-- **Security & Operations analysts exploring unfamiliar logs**: Discover what fields exist in an unknown log dump, distinguish standard fields (timestamp, severity, host, service, pid, message) from domain-specific or opaque fields, and get educated, confidence-scored semantic guesses for custom keys or positional tokens.
+- **Developers & SREs debugging incidents**: Quickly correlate events across multiple log files (e.g., application JSONL logs, system `/var/log/syslog` files, and Windows `.evtx` artifacts) within a specific time window.
+- **Security & Operations analysts exploring unfamiliar logs**: Discover what fields exist in an unknown log dump or offline `.evtx` triage directory, distinguish standard fields (timestamp, severity, host, service, pid, message) from domain-specific or opaque fields, and get educated, confidence-scored semantic guesses for custom keys or positional tokens.
 - **Privacy- and cost-conscious engineering teams**: Analyze sensitive production logs completely on-premises/LAN using local models (from 3B–8B 8K-context models like IBM Granite 4.2 8B/3B up to 20B+ 64K-context models) with optional fallback to any OpenAI-compatible cloud endpoint.
 
 ---
@@ -26,6 +26,9 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
     - RFC 3164 (BSD syslog: `Mmm dd hh:mm:ss host app[pid]: message`)
     - RFC 5424 (`<pri>version timestamp host app procid msgid [structured-data] msg`)
     - Common application text logs and `key=value` (logfmt) tails embedded inside syslog/text lines.
+  - **Native Offline Windows Event Logs (`.evtx`)**:
+    - Pure-Go, stdlib-only `[MS-EVEN6]` binary and `BinXml` parser (`internal/evtx`) running on both Linux and Windows (`CGO_ENABLED=0`, zero third-party dependencies).
+    - Extracts `System`, `EventData`, and `UserData` fields (including `event_id`, `event_record_id`, `channel`, `keywords` decoded to `Audit Failure`/`Audit Success`, and structured event parameters), normalizes `FILETIME` / `SystemTime` timestamps to UTC, salvages valid records from corrupt/truncated chunks, and indexes records with `os.File.ReadAt` for cross-file timeline correlation.
 - **Scale-Agnostic Processing**: Handle both small log snippets (KB) and very large log files (hundreds of MB to multi-GB) via streaming line readers, reservoir/stratified sampling for schema inference, and indexed/streaming query execution so the LLM never ingests raw multi-megabyte payloads directly.
 
 ### 3.2 Automatic Timestamp Detection & Normalization

@@ -454,6 +454,11 @@ func (s *Store) Overview() OverviewReport {
 			}
 			report.Files[i].SeverityCounts = cloned
 		}
+		if ov.Warnings != nil {
+			clonedWarnings := make([]string, len(ov.Warnings))
+			copy(clonedWarnings, ov.Warnings)
+			report.Files[i].Warnings = clonedWarnings
+		}
 	}
 	report.TotalFiles = len(s.fileOverviews)
 

@@ -24,7 +24,8 @@ This plan breaks Track 004 (Offline Windows Event Log `.evtx` Support) into 3 se
 ---
 
 ## Checkpoint 3: Agent / CLI End-to-End Verification & Documentation (`internal/agent`, `internal/cli`, `README.md`, `conductor/*`)
-- [ ] Add end-to-end tests in `internal/agent/agent_test.go` and `internal/cli/cli_test.go` verifying `dendro inspect <file.evtx> --no-llm [--json]` and `dendro ask` / agent tool execution (`get_log_overview`, `get_inferred_schema`, `query_logs`, `aggregate_logs`, `get_log_context`) against synthetic `.evtx` datasets.
-- [ ] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document native offline `.evtx` ingestion on Linux and Windows (keeping the PowerShell export tip as an optional way to include OS-rendered DLL prose from a live Windows host).
-- [ ] Check off all Track 004 items in `plan.md` and mark `004-windows-evtx-support` completed (`[x]`) in `conductor/tracks.md`.
-- [ ] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && go test -v -count=1 ./...` and `CGO_ENABLED=0` Linux/Windows x64 cross-builds.
+- [x] Add end-to-end tests in `internal/agent/agent_test.go` and `internal/cli/cli_test.go` verifying `dendro inspect <file.evtx> --no-llm [--json]` and `dendro ask` / agent tool execution (`get_log_overview`, `get_inferred_schema`, `query_logs`, `aggregate_logs`, `get_log_context`) against synthetic `.evtx` datasets.
+- [x] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document native offline `.evtx` ingestion on Linux and Windows (keeping the PowerShell export tip as an optional way to include OS-rendered DLL prose from a live Windows host).
+- [x] Check off all Track 004 items in `plan.md` and mark `004-windows-evtx-support` completed (`[x]`) in `conductor/tracks.md`.
+- [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && go test -v -count=1 ./...` and `CGO_ENABLED=0` Linux/Windows x64 cross-builds.
+
