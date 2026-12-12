@@ -20,6 +20,7 @@ flowchart TD
     Engine --> Detector["Format & Timestamp Detector (internal/parser)"]
     Detector --> JSONL["JSON / JSONL Parser"]
     Detector --> Syslog["Syslog (RFC 3164 / 5424) & Logfmt Parser"]
+    Engine --> EVTX["Offline EVTX & BinXml Parser (internal/evtx)"]
     
     Engine --> Store["Hybrid Query & Index Engine (internal/store)"]
     Engine --> Profiler["Field & Schema Profiler (internal/schema)"]
@@ -48,6 +49,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
     1. **JSONL / JSON**: Lines starting with `{` and valid JSON objects. Extracts standard fields via heuristic synonym maps (`timestamp`/`@timestamp`/`ts`/`time`/`date`, `level`/`severity`/`lvl`/`log.level`, `message`/`msg`/`log`, `service`/`app`/`logger`, `host`/`hostname`, `pid`/`procid`) and treats all remaining keys (including flattened dotted paths like `http.status_code`) as candidate dynamic fields.
     2. **Syslog RFC 5424**: `<PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [STRUCTURED-DATA] MSG`. Parses structured data `[id k="v" ...]` and any trailing `key=value` or JSON payload in `MSG`.
     3. **Syslog RFC 3164 & Common Text Logs**: `TIMESTAMP HOSTNAME APP[PID]: MSG` or `TIMESTAMP [LEVEL] APP: MSG`. Extracts trailing `key=value` pairs (logfmt) or inline patterns (IP addresses, HTTP status/method, durations, UUIDs) as candidate fields.
+    4. **Native Offline Windows Event Logs (`.evtx`, `internal/evtx`)**: Detected by the 8-byte `ElfFile\x00` magic header before text/binary classification during `store.Open`. Pure-Go stdlib `[MS-EVEN6]` `ElfChnk\x00` chunk scanner and `BinXml` decoder with zero third-party dependencies, `FILETIME` sentinel guards (`0` / `0x7fffffffffffffff`), audit `Keywords` decoding (`Audit Failure` / `Audit Success`), forensic corrupt/truncated chunk resilience, and `os.File.ReadAt` random-access record retrieval (`ChunkOffset`, `RecordOffset`, `RecordSize`).
 - **Zero-Prompt Timestamp Engine**:
   - Ordered layout matcher + fast path caching per file: Once a file's timestamp layout is identified on the first lines, subsequent lines try the cached layout first (`O(1)` layout selection) before falling back to the full parser chain.
   - Handles ISO-8601 / RFC 3339, RFC 3164 (with smart year inference from file `ModTime`), Apache/Nginx CLF, custom date-times, and numeric/string Unix epochs (auto-distinguishing seconds, milliseconds, microseconds, and nanoseconds by magnitude).
@@ -100,6 +102,8 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  │   └── tracks/                  # Detailed per-track spec.md & plan.md files
  ├── internal/
  │   ├── config/                  # CLI flags, env vars & ContextBudget policy loader
+ │   ├── evtx/                    # Pure-Go stdlib [MS-EVEN6] .evtx & BinXml parser (corrupt-chunk resilient)
+ │   ├── evtxtest/                # Deterministic synthetic .evtx binary fixture builder for tests
  │   ├── parser/                  # Timestamp auto-detector, JSONL, RFC3164/5424 & logfmt parsers
  │   ├── schema/                  # Deterministic field profiler & batched LLM semantic field inferrer
  │   ├── store/                   # Streaming log indexer, byte-offset reader & query/aggregation engine

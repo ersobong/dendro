@@ -18,7 +18,10 @@ import (
 	"unicode/utf8"
 
 	"dendro/internal/config"
+	"dendro/internal/evtxtest"
 	"dendro/internal/llm"
+	"dendro/internal/parser"
+	"dendro/internal/schema"
 	"dendro/internal/store"
 )
 
@@ -1387,4 +1390,232 @@ func TestContextLengthExceededAutoCompactionRecovery(t *testing.T) {
 			t.Fatalf("expected history rollback to exact pre-turn snapshot:\nbefore=%+v\nafter=%+v", before, after)
 		}
 	})
+}
+
+func TestAgentEVTX_AllToolsAndCitations(t *testing.T) {
+	dir := t.TempDir()
+	evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+
+	authTS := evtxtest.DefaultT2.Add(2 * time.Second).UTC().Format(time.RFC3339)
+	authLine := fmt.Sprintf("<38>1 %s linux01 sshd 2222 - - Failed password for bob from 10.0.0.55\n", authTS)
+	if err := os.WriteFile(filepath.Join(dir, "auth.log"), []byte(authLine), 0o644); err != nil {
+		t.Fatalf("write auth.log: %v", err)
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	client := llm.NewClient(config.Config{BaseURL: "http://127.0.0.1:1"})
+	ag, err := New(st, client)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 1. get_log_overview
+	ovOut, err := ag.ExecuteTool("get_log_overview", "{}")
+	if err != nil {
+		t.Fatalf("get_log_overview: %v", err)
+	}
+	var ov struct {
+		TotalFiles   int            `json:"total_files"`
+		TotalLines   int            `json:"total_lines"`
+		FormatCounts map[string]int `json:"format_counts"`
+		Files        []struct {
+			RelPath   string `json:"rel_path"`
+			Format    string `json:"format"`
+			LineCount int    `json:"line_count"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(ovOut), &ov); err != nil {
+		t.Fatalf("unmarshal overview: %v\n%s", err, ovOut)
+	}
+	if ov.TotalFiles != 2 || ov.TotalLines != 4 || ov.FormatCounts[parser.FormatEVTX] != 1 {
+		t.Fatalf("unexpected overview counts: %+v", ov)
+	}
+	var sawEVTX, sawAuth bool
+	for _, f := range ov.Files {
+		if f.RelPath == "Security.evtx" && f.Format == parser.FormatEVTX && f.LineCount == 3 {
+			sawEVTX = true
+		}
+		if f.RelPath == "auth.log" && f.LineCount == 1 {
+			sawAuth = true
+		}
+	}
+	if !sawEVTX || !sawAuth {
+		t.Fatalf("overview missing expected files: %+v", ov.Files)
+	}
+
+	// 2. get_inferred_schema
+	scOut, err := ag.ExecuteTool("get_inferred_schema", `{"category":"dynamic"}`)
+	if err != nil {
+		t.Fatalf("get_inferred_schema: %v", err)
+	}
+	var rep schema.SchemaReport
+	if err := json.Unmarshal([]byte(scOut), &rep); err != nil {
+		t.Fatalf("unmarshal schema: %v\n%s", err, scOut)
+	}
+	dynSeen := make(map[string]bool, len(rep.DynamicFields))
+	for _, f := range rep.DynamicFields {
+		dynSeen[f.Name] = true
+	}
+	for _, want := range []string{"event_id", "keywords", "TargetUserName", "IpAddress"} {
+		if !dynSeen[want] {
+			t.Fatalf("schema dynamic_fields missing %q: %+v", want, rep.DynamicFields)
+		}
+	}
+
+	// 3. query_logs
+	qOut, err := ag.ExecuteTool("query_logs", `{"field_equals":{"event_id":"4625"},"field_contains":{"keywords":"Audit Failure"}}`)
+	if err != nil {
+		t.Fatalf("query_logs: %v", err)
+	}
+	var qRes struct {
+		TotalMatches  int               `json:"total_matches"`
+		ReturnedCount int               `json:"returned_count"`
+		Records       []formattedRecord `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(qOut), &qRes); err != nil {
+		t.Fatalf("unmarshal query_logs: %v\n%s", err, qOut)
+	}
+	if qRes.TotalMatches != 1 || qRes.ReturnedCount != 1 {
+		t.Fatalf("expected 1 match for event_id=4625 & Audit Failure, got %+v", qRes)
+	}
+	rec := qRes.Records[0]
+	if rec.Citation != "[Security.evtx:2]" {
+		t.Fatalf("expected citation [Security.evtx:2], got %q", rec.Citation)
+	}
+	if !strings.Contains(qOut, "bob") || !strings.Contains(qOut, "10.0.0.55") {
+		t.Fatalf("expected bob and 10.0.0.55 in query_logs output: %s", qOut)
+	}
+
+	// 4. aggregate_logs
+	aggIDOut, err := ag.ExecuteTool("aggregate_logs", `{"group_by":"field:event_id","file_pattern":"*.evtx"}`)
+	if err != nil {
+		t.Fatalf("aggregate_logs event_id: %v", err)
+	}
+	var aggRes struct {
+		GroupBy      string                  `json:"group_by"`
+		TotalMatched int                     `json:"total_matched"`
+		Buckets      []store.AggregateBucket `json:"buckets"`
+	}
+	if err := json.Unmarshal([]byte(aggIDOut), &aggRes); err != nil {
+		t.Fatalf("unmarshal aggregate event_id: %v\n%s", err, aggIDOut)
+	}
+	if aggRes.TotalMatched != 3 || len(aggRes.Buckets) != 3 {
+		t.Fatalf("expected 3 event_id buckets totaling 3, got %+v", aggRes)
+	}
+
+	aggKWOut, err := ag.ExecuteTool("aggregate_logs", `{"group_by":"field:keywords","file_pattern":"*.evtx"}`)
+	if err != nil {
+		t.Fatalf("aggregate_logs keywords: %v", err)
+	}
+	if err := json.Unmarshal([]byte(aggKWOut), &aggRes); err != nil {
+		t.Fatalf("unmarshal aggregate keywords: %v\n%s", err, aggKWOut)
+	}
+	kwBuckets := make(map[string]int, len(aggRes.Buckets))
+	for _, b := range aggRes.Buckets {
+		kwBuckets[b.Key] = b.Count
+	}
+	if len(aggRes.Buckets) == 0 || !strings.Contains(aggKWOut, "Audit Failure") || !strings.Contains(aggKWOut, "Audit Success") {
+		t.Fatalf("expected Audit Failure and Audit Success in keywords buckets, got %v (%s)", kwBuckets, aggKWOut)
+	}
+
+	// 5. get_log_context (line-range mode & cross-file UTC window correlation)
+	ctxLineOut, err := ag.ExecuteTool("get_log_context", `{"file":"Security.evtx","line_num":2,"before":1,"after":1}`)
+	if err != nil {
+		t.Fatalf("get_log_context line mode: %v", err)
+	}
+	var ctxRes struct {
+		Target  *formattedRecord  `json:"target"`
+		Count   int               `json:"count"`
+		Records []formattedRecord `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(ctxLineOut), &ctxRes); err != nil {
+		t.Fatalf("unmarshal line context: %v\n%s", err, ctxLineOut)
+	}
+	if ctxRes.Target == nil || ctxRes.Target.Citation != "[Security.evtx:2]" || ctxRes.Count != 3 {
+		t.Fatalf("unexpected line context: %+v", ctxRes)
+	}
+
+	ctxWinArgs := fmt.Sprintf(`{"timestamp":%q,"window":"5s"}`, evtxtest.DefaultT2.Format(time.RFC3339))
+	ctxWinOut, err := ag.ExecuteTool("get_log_context", ctxWinArgs)
+	if err != nil {
+		t.Fatalf("get_log_context window mode: %v", err)
+	}
+	if err := json.Unmarshal([]byte(ctxWinOut), &ctxRes); err != nil {
+		t.Fatalf("unmarshal window context: %v\n%s", err, ctxWinOut)
+	}
+	if ctxRes.Count != 2 {
+		t.Fatalf("expected 2 correlated records in +-5s window, got %d (%s)", ctxRes.Count, ctxWinOut)
+	}
+	if ctxRes.Records[0].Citation != "[Security.evtx:2]" || ctxRes.Records[1].Citation != "[auth.log:1]" {
+		t.Fatalf("unexpected correlated citations: %+v", ctxRes.Records)
+	}
+
+	// 6. End-to-end Agent.Ask against mock OpenAI server
+	var turn atomic.Int32
+	var sawToolResult atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		n := turn.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				ID: "evtx-1",
+				Choices: []llm.Choice{{
+					FinishReason: "tool_calls",
+					Message: llm.Message{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{{
+							ID:   "tc_evtx_1",
+							Type: "function",
+							Function: llm.FunctionCall{
+								Name:      "query_logs",
+								Arguments: `{"field_equals":{"event_id":"4625"}}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "[Security.evtx:2]") && strings.Contains(m.Content, "bob") && strings.Contains(m.Content, "10.0.0.55") {
+				sawToolResult.Store(true)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+			ID: "evtx-2",
+			Choices: []llm.Choice{{
+				FinishReason: "stop",
+				Message: llm.Message{
+					Role:    "assistant",
+					Content: "User bob failed logon from 10.0.0.55 (Event ID 4625) at [Security.evtx:2].",
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	askClient := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+	askAg, err := New(st, askClient)
+	if err != nil {
+		t.Fatalf("New askAg: %v", err)
+	}
+	res, err := askAg.Ask(context.Background(), "Which user failed logon?")
+	if err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+	if !sawToolResult.Load() {
+		t.Fatalf("mock LLM did not receive expected [Security.evtx:2] tool result")
+	}
+	if res.TurnsUsed != 2 || res.ToolCalls != 1 || !strings.Contains(res.Answer, "[Security.evtx:2]") {
+		t.Fatalf("unexpected Ask result: %+v", res)
+	}
 }

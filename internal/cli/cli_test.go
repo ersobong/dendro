@@ -16,7 +16,11 @@ import (
 	"testing"
 
 	"dendro/internal/agent"
+	"dendro/internal/evtxtest"
 	"dendro/internal/llm"
+	"dendro/internal/parser"
+	"dendro/internal/schema"
+	"dendro/internal/store"
 )
 
 // helper to run CLI and capture outputs
@@ -571,5 +575,124 @@ func TestChatBannerAndSlashVersion(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("chat output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestInspectEVTX_DeterministicAndJSON(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+
+	out, errOut, err := runCLI(t, []string{"inspect", evtxPath, "--no-llm"}, nil)
+	if err != nil {
+		t.Fatalf("cli.Run inspect --no-llm returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	for _, want := range []string{"evtx", "event_id", "keywords", "TargetUserName"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("inspect text output missing %q:\n%s", want, out)
+		}
+	}
+
+	outJSON, errOutJSON, err := runCLI(t, []string{"inspect", evtxPath, "--no-llm", "--json"}, nil)
+	if err != nil {
+		t.Fatalf("cli.Run inspect --no-llm --json returned error: %v", err)
+	}
+	if errOutJSON != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOutJSON)
+	}
+	var resp struct {
+		Overview store.OverviewReport `json:"overview"`
+		Schema   schema.SchemaReport  `json:"schema"`
+	}
+	if err := json.Unmarshal([]byte(outJSON), &resp); err != nil {
+		t.Fatalf("failed to unmarshal inspect JSON: %v\n%s", err, outJSON)
+	}
+	if resp.Overview.TotalFiles != 1 || resp.Overview.TotalLines != 3 || resp.Overview.FormatCounts[parser.FormatEVTX] != 1 {
+		t.Fatalf("unexpected EVTX overview: %+v", resp.Overview)
+	}
+	if len(resp.Overview.Files) != 1 || resp.Overview.Files[0].Format != parser.FormatEVTX || resp.Overview.Files[0].LineCount != 3 {
+		t.Fatalf("unexpected EVTX file overview: %+v", resp.Overview.Files)
+	}
+	dynSeen := make(map[string]bool, len(resp.Schema.DynamicFields))
+	for _, f := range resp.Schema.DynamicFields {
+		dynSeen[f.Name] = true
+	}
+	for _, want := range []string{"event_id", "keywords", "TargetUserName", "IpAddress"} {
+		if !dynSeen[want] {
+			t.Fatalf("inspect JSON schema dynamic_fields missing %q: %+v", want, resp.Schema.DynamicFields)
+		}
+	}
+}
+
+func TestAskEVTX_EndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	evtxPath := evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+
+	var turn atomic.Int32
+	var sawToolResult atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		n := turn.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				ID: "cli-evtx-1",
+				Choices: []llm.Choice{{
+					FinishReason: "tool_calls",
+					Message: llm.Message{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{{
+							ID:   "tc_cli_evtx_1",
+							Type: "function",
+							Function: llm.FunctionCall{
+								Name:      "query_logs",
+								Arguments: `{"field_equals":{"event_id":"4625"}}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "[Security.evtx:2]") && strings.Contains(m.Content, "Audit Failure") {
+				sawToolResult.Store(true)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+			ID: "cli-evtx-2",
+			Choices: []llm.Choice{{
+				FinishReason: "stop",
+				Message: llm.Message{
+					Role:    "assistant",
+					Content: "User bob failed logon (Event ID 4625, Audit Failure) from 10.0.0.55 at [Security.evtx:2].",
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	args := []string{"ask", evtxPath, "Which user failed logon?", "--base-url", srv.URL, "--api-key", "test-key", "--model", "test-model"}
+	out, errOut, err := runCLI(t, args, nil)
+	if err != nil {
+		t.Fatalf("cli.Run ask returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("stderr should be empty, got: %s", errOut)
+	}
+	if !sawToolResult.Load() {
+		t.Fatalf("mock server did not receive expected tool result containing [Security.evtx:2] and Audit Failure")
+	}
+	if !strings.Contains(out, "[Security.evtx:2]") || !strings.Contains(out, "bob") {
+		t.Fatalf("ask output missing expected citation or user: %s", out)
 	}
 }

@@ -2,7 +2,7 @@
 
 **Dendro (`dendro`)** is a lightweight, local-first CLI for **consultants, IT engineers, and security analysts** who need to drop onto a set of unfamiliar log files and start asking questions right away—without writing custom parsers, normalizing timestamps, setting up a SIEM/pipeline, or manually slicing files with `grep`, `awk`, and `jq`.
 
-Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed Go binary with **zero external runtime dependencies** and supports fully offline deterministic inspection via `--no-llm`.
+Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`, and native offline Windows Event Log `.evtx` files on both Linux and Windows), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed Go binary with **zero external runtime dependencies** and supports fully offline deterministic inspection via `--no-llm`.
 
 *Named after **dendrochronology**—the science of reading rings in timber to reconstruct timelines of events.*
 
@@ -13,6 +13,7 @@ Point `dendro` at a single log file or a directory of mixed logs and it automati
   - RFC 5424 syslog (with structured data)
   - RFC 3164 BSD syslog
   - Timestamped text + `logfmt`
+  - Native offline Windows Event Log (`.evtx`) on both Linux and Windows — pure-Go `[MS-EVEN6]` `BinXml` parser with zero external dependencies, automatic `Audit Failure`/`Audit Success` keyword decoding, corrupt-chunk salvage, and cross-file UTC timeline correlation alongside Linux/application logs
 
 - **Automatic Timestamp Detection & UTC Normalization** – Supports RFC 3339 / ISO‑8601, BSD syslog (with smart reference‑year and leap‑year/rollover inference), Apache CLF, RFC 1123/2822, slash dates, and Unix epochs (`s`, `ms`, `us`, `ns`).  Per‑file `O(1)` layout caching keeps detection fast.
 
@@ -43,7 +44,7 @@ $ dendro chat <path> [--context-window 8192]
 # REPL commands: /overview, /files, /schema, /model, /reset, /help, /quit, /version
 ```
 
-All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
+All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
 
 ```bash
 # Check version and build metadata
@@ -54,21 +55,33 @@ $ dendro chat <path>
 /version
 ```
 
-### Windows Event Logs (Exporting to JSONL)
+### Windows Event Logs (`.evtx`)
 
-While native offline `.evtx` ingestion is planned (Track 004), you can analyze Windows Event Logs with `dendro` today by exporting them to BOM-free UTF-8 JSONL in PowerShell (works in both Windows PowerShell 5.1 and PowerShell 7+):
+Dendro natively ingests offline Windows Event Log (`.evtx`) files on both **Linux and Windows** using a pure-Go `[MS-EVEN6]` `BinXml` parser with zero external dependencies or Windows APIs. It decodes `System`, `EventData`, and `UserData` fields (including `event_id`, `channel`, `event_record_id`, `TargetUserName`, `IpAddress`, and `Audit Failure`/`Audit Success` `keywords`), indexes records with `os.File.ReadAt`, and correlates `.evtx` events in UTC alongside syslog and JSONL files:
+
+```bash
+# Inspect an offline .evtx file deterministically (works on Linux and Windows)
+$ dendro inspect Security.evtx --no-llm
+
+# Investigate mixed Windows .evtx + Linux syslog/JSONL artifacts in a triage directory
+$ dendro ask ./triage-dir/ "Correlate failed Security logons with sshd auth failures around 14:31 UTC"
+```
+
+#### Optional: Exporting Live Windows Channels to JSONL for OS-Rendered Message Prose
+
+`.evtx` files store event parameters rather than localized message prose (which Windows normally formats at display time using installed provider DLLs). When an analyst specifically wants Windows OS DLL-rendered English `Message` strings from a live Windows host, you can optionally export channels to BOM-free UTF-8 JSONL in PowerShell (Windows PowerShell 5.1 and PowerShell 7+):
 
 ```powershell
 # Export from a live Windows channel (use an elevated prompt for Security)
 $lines = Get-WinEvent -LogName System -MaxEvents 1000 | ForEach-Object { [pscustomobject]@{ timestamp = $(if ($_.TimeCreated) { $_.TimeCreated.ToUniversalTime().ToString("o") }); level = $(switch ($_.Level) { 1 { 'FATAL' } 2 { 'ERROR' } 3 { 'WARN' } 5 { 'DEBUG' } 0 { 'INFO' } 4 { 'INFO' } default { $_.LevelDisplayName } }); service = $_.ProviderName; host = $_.MachineName; pid = $_.ProcessId; event_id = $_.Id; record_id = $_.RecordId; message = $_.Message } | ConvertTo-Json -Compress }
 [System.IO.File]::WriteAllLines((Join-Path $PWD 'system-events.jsonl'), [string[]]@($lines), [System.Text.UTF8Encoding]::new($false))
 
-# Export from an offline .evtx file (add -MaxEvents N for very large files; message may be null if provider DLLs are absent)
+# Export from an offline .evtx file on a Windows host with matching provider DLLs (add -MaxEvents N for large files)
 $lines = Get-WinEvent -Path .\Security.evtx | ForEach-Object { [pscustomobject]@{ timestamp = $(if ($_.TimeCreated) { $_.TimeCreated.ToUniversalTime().ToString("o") }); level = $(switch ($_.Level) { 1 { 'FATAL' } 2 { 'ERROR' } 3 { 'WARN' } 5 { 'DEBUG' } 0 { 'INFO' } 4 { 'INFO' } default { $_.LevelDisplayName } }); service = $_.ProviderName; host = $_.MachineName; pid = $_.ProcessId; event_id = $_.Id; record_id = $_.RecordId; message = $_.Message } | ConvertTo-Json -Compress }
 [System.IO.File]::WriteAllLines((Join-Path $PWD 'security-events.jsonl'), [string[]]@($lines), [System.Text.UTF8Encoding]::new($false))
 ```
 
-Then run `dendro inspect`, `dendro ask`, or `dendro chat` directly on the exported `.jsonl` file.
+Then run `dendro inspect`, `dendro ask`, or `dendro chat` directly on the `.evtx` file, exported `.jsonl` file, or mixed directory.
 
 ## Configuration & Precedence
 
@@ -112,6 +125,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 ├── cmd/dendro/          # CLI entry point
 ├── conductor/           # Tracks, product docs, workflow
 ├── internal/config/     # Configuration & context-budget policy
+├── internal/evtx/       # Pure-Go offline Windows Event Log (.evtx / BinXml) parser
 ├── internal/parser/     # Log parsing logic
 ├── internal/store/      # In‑memory store & query engine
 ├── internal/schema/     # Schema inference & batched LLM enrichment
@@ -125,7 +139,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── CONTRIBUTING.md
 ```
 
-> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), and Track 003 (GitHub Actions CI & On-Demand Release Pipeline) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), and Track 004 (Offline Windows Event Log (`.evtx`) Support) are complete.
 
 ### Build, Format, Vet, Test
 
