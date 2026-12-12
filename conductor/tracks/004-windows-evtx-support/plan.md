@@ -28,4 +28,3 @@ This plan breaks Track 004 (Offline Windows Event Log `.evtx` Support) into 3 se
 - [x] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document native offline `.evtx` ingestion on Linux and Windows (keeping the PowerShell export tip as an optional way to include OS-rendered DLL prose from a live Windows host).
 - [x] Check off all Track 004 items in `plan.md` and mark `004-windows-evtx-support` completed (`[x]`) in `conductor/tracks.md`.
 - [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && go test -v -count=1 ./...` and `CGO_ENABLED=0` Linux/Windows x64 cross-builds.
-

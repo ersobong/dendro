@@ -640,6 +640,15 @@ func TestEVTX_CorruptPartialSalvagesValidRecords(t *testing.T) {
 	if s.Files()[0].Warnings[0] != origWarn {
 		t.Fatalf("Files() Warnings slice was not defensively cloned")
 	}
+
+	if len(ov.Files) != 1 || len(ov.Files[0].Warnings) == 0 {
+		t.Fatalf("expected non-empty Overview() warnings on partial corrupt evtx, got %+v", ov.Files)
+	}
+	origOvWarn := ov.Files[0].Warnings[0]
+	ov.Files[0].Warnings[0] = "mutated"
+	if s.Overview().Files[0].Warnings[0] != origOvWarn {
+		t.Fatalf("Overview() Warnings slice was not defensively cloned")
+	}
 }
 
 func TestEVTX_ZeroRecordNonFatal(t *testing.T) {
