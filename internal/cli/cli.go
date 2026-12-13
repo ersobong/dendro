@@ -8,13 +8,17 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"time"
 
 	"dendro/internal/agent"
 	"dendro/internal/config"
 	"dendro/internal/llm"
 	"dendro/internal/schema"
 	"dendro/internal/store"
+	"dendro/internal/transcript"
+	"dendro/internal/tui"
 )
 
 func writeVersion(stdout io.Writer, jsonOut bool) error {
@@ -134,7 +138,7 @@ func usage() string {
 Commands:
   inspect <path> [--no-llm] [--json]   Inspect log dataset at <path>
   ask <path> <question> [--json]       Ask a question about logs at <path>
-  chat <path>                          Interactive chat session
+  chat <path> [--plain]                Interactive chat session (TUI or --plain REPL)
   version [--json]                     Show version and build metadata
 
 Options:
@@ -147,12 +151,16 @@ Options:
   --context-window <tokens>  Maximum context window in tokens (0 = auto-detect)
   --no-llm             Disable LLM usage for deterministic-only inspection
   --json               Emit machine-readable JSON output
+  --plain              Force plain-text REPL instead of TUI for chat
   -h, --help           Show this help message
   --version            Show version`
 }
 
 // runInspect handles the inspect subcommand.
 func runInspect(ctx context.Context, pos []string, cfg config.Config, stdout, stderr io.Writer) error {
+	if cfg.Plain {
+		return errors.New("--plain can only be used with 'chat'")
+	}
 	if len(pos) < 2 {
 		return errors.New("inspect requires a path argument")
 	}
@@ -205,6 +213,9 @@ func runInspect(ctx context.Context, pos []string, cfg config.Config, stdout, st
 
 // runAsk handles the ask subcommand.
 func runAsk(ctx context.Context, pos []string, cfg config.Config, stdout io.Writer) error {
+	if cfg.Plain {
+		return errors.New("--plain can only be used with 'chat'")
+	}
 	if cfg.NoLLM {
 		return errors.New("--no-llm cannot be used with 'ask'")
 	}
@@ -251,6 +262,20 @@ func runAsk(ctx context.Context, pos []string, cfg config.Config, stdout io.Writ
 	return nil
 }
 
+func isInteractiveTTY(stdin io.Reader, stdout io.Writer) bool {
+	inFile, okIn := stdin.(*os.File)
+	outFile, okOut := stdout.(*os.File)
+	if !okIn || !okOut {
+		return false
+	}
+	inInfo, errIn := inFile.Stat()
+	outInfo, errOut := outFile.Stat()
+	if errIn != nil || errOut != nil {
+		return false
+	}
+	return (inInfo.Mode()&os.ModeCharDevice) != 0 && (outInfo.Mode()&os.ModeCharDevice) != 0
+}
+
 // runChat handles the chat subcommand.
 func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Reader, stdout, stderr io.Writer) error {
 	if cfg.NoLLM {
@@ -281,6 +306,53 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 	client := llm.NewClient(cfg)
 	ctxTokens, _ := client.DetectContextWindow(ctx)
 	budget := config.BudgetForContextWindow(ctxTokens)
+
+	bi := CurrentBuildInfo()
+	rec := transcript.NewRecorder(transcript.SessionMeta{
+		Version:       bi.Version,
+		Build:         bi.Build,
+		Commit:        bi.Commit,
+		TargetPath:    path,
+		TotalFiles:    ov.TotalFiles,
+		TotalLines:    ov.TotalLines,
+		Formats:       keys(ov.FormatCounts),
+		Model:         cfg.Model,
+		ContextWindow: ctxTokens,
+		StartedAt:     time.Now().UTC(),
+	})
+
+	if !cfg.Plain && isInteractiveTTY(stdin, stdout) {
+		eventCh := make(chan agent.AgentEvent, 64)
+		ag, err := agent.New(st, client, agent.AgentOptions{
+			MaxTurns:      cfg.MaxTurns,
+			Schema:        &rep,
+			ContextBudget: &budget,
+			OnEvent: func(ev agent.AgentEvent) {
+				select {
+				case eventCh <- ev:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			close(eventCh)
+			return fmt.Errorf("failed to create agent: %w", err)
+		}
+		defer close(eventCh)
+		return tui.Run(ctx, tui.Options{
+			Agent:         ag,
+			Overview:      ov,
+			Schema:        rep,
+			Recorder:      rec,
+			ModelName:     cfg.Model,
+			BaseURL:       cfg.BaseURL,
+			ContextWindow: ctxTokens,
+			BuildInfo:     FormatVersion(bi),
+			TargetPath:    path,
+			EventCh:       eventCh,
+		})
+	}
+
 	ag, err := agent.New(st, client, agent.AgentOptions{
 		MaxTurns:      cfg.MaxTurns,
 		Schema:        &rep,
@@ -290,7 +362,6 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 		return fmt.Errorf("failed to create agent: %w", err)
 	}
 
-	bi := CurrentBuildInfo()
 	fmt.Fprintf(stdout, "Dendro chat session (%s, build %s, commit %s)\n", bi.Version, bi.Build, bi.Commit)
 	fmt.Fprintf(stdout, "  Files: %d, Lines: %d, Model: %s\n", ov.TotalFiles, ov.TotalLines, cfg.Model)
 	fmt.Fprintln(stdout, "  Type /help for commands")
@@ -308,9 +379,11 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" {
 			if strings.HasPrefix(trimmed, "/") {
-				switch strings.ToLower(trimmed) {
+				parts := strings.Fields(trimmed)
+				cmd := strings.ToLower(parts[0])
+				switch cmd {
 				case "/help":
-					fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /version, /reset, /help, /quit")
+					fmt.Fprintln(stdout, "/overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /help, /quit")
 				case "/overview":
 					printOverview(stdout, ov)
 				case "/files":
@@ -319,8 +392,28 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 					printSchema(stdout, rep)
 				case "/model":
 					fmt.Fprintf(stdout, "BaseURL: %s, Model: %s\n", cfg.BaseURL, cfg.Model)
+				case "/export":
+					clean := false
+					exportPath := ""
+					for _, tok := range parts[1:] {
+						if tok == "--clean" {
+							clean = true
+						} else if exportPath == "" {
+							exportPath = tok
+						}
+					}
+					outPath, expErr := rec.WriteMarkdownFile(exportPath, transcript.ExportOptions{
+						IncludeTools: !clean,
+						ExportedAt:   time.Now().UTC(),
+					})
+					if expErr != nil {
+						fmt.Fprintf(stderr, "error: export failed: %v\n", expErr)
+					} else {
+						fmt.Fprintf(stdout, "Exported transcript to %s\n", outPath)
+					}
 				case "/reset":
 					ag.ResetHistory()
+					rec.Reset()
 					fmt.Fprintln(stdout, "History reset.")
 				case "/quit", "/exit":
 					return nil
@@ -330,10 +423,12 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 					fmt.Fprintf(stderr, "unknown command: %s\n", trimmed)
 				}
 			} else {
+				start := time.Now()
 				res, askErr := ag.Ask(ctx, trimmed)
 				if askErr != nil {
 					fmt.Fprintf(stderr, "error: %v\n", askErr)
 				} else {
+					rec.AddTurn(trimmed, res.Answer, res.ToolTrace, time.Since(start))
 					fmt.Fprintln(stdout, res.Answer)
 				}
 			}

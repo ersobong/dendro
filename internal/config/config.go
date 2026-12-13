@@ -34,6 +34,7 @@ type Config struct {
 	MaxTurns            int
 	NoLLM               bool
 	JSONOutput          bool
+	Plain               bool
 	ConfigPath          string
 	ContextWindow       int
 	ContextWindowSource string
@@ -53,6 +54,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Int("max_turns", c.MaxTurns),
 		slog.Bool("no_llm", c.NoLLM),
 		slog.Bool("json_output", c.JSONOutput),
+		slog.Bool("plain", c.Plain),
 		slog.String("config_path", c.ConfigPath),
 		slog.Int("context_window", c.ContextWindow),
 	)
@@ -65,8 +67,8 @@ func (c Config) String() string {
 		redacted = "[REDACTED]"
 	}
 	return fmt.Sprintf(
-		"BaseURL=%s Model=%s APIKey=%s Timeout=%s MaxTurns=%d NoLLM=%t JSONOutput=%t ConfigPath=%s ContextWindow=%d",
-		c.BaseURL, c.Model, redacted, c.Timeout, c.MaxTurns, c.NoLLM, c.JSONOutput, c.ConfigPath, c.ContextWindow,
+		"BaseURL=%s Model=%s APIKey=%s Timeout=%s MaxTurns=%d NoLLM=%t JSONOutput=%t Plain=%t ConfigPath=%s ContextWindow=%d",
+		c.BaseURL, c.Model, redacted, c.Timeout, c.MaxTurns, c.NoLLM, c.JSONOutput, c.Plain, c.ConfigPath, c.ContextWindow,
 	)
 }
 
@@ -79,6 +81,7 @@ type FlagOverrides struct {
 	MaxTurns      int
 	NoLLM         bool
 	JSONOutput    bool
+	Plain         bool
 	ConfigPath    string
 	ContextWindow int
 }
@@ -92,6 +95,7 @@ func BindFlags(fs *flag.FlagSet, opts *FlagOverrides) {
 	fs.IntVar(&opts.MaxTurns, "max-turns", 0, "Maximum tool-calling turns per query")
 	fs.BoolVar(&opts.NoLLM, "no-llm", false, "Disable LLM usage for deterministic-only inspection")
 	fs.BoolVar(&opts.JSONOutput, "json", false, "Emit machine-readable JSON output")
+	fs.BoolVar(&opts.Plain, "plain", false, "Force plain-text REPL instead of TUI for chat")
 	fs.StringVar(&opts.ConfigPath, "config", "", "Path to explicit JSON configuration file")
 	fs.IntVar(&opts.ContextWindow, "context-window", 0, "Maximum context window in tokens (0 = auto-detect)")
 }
@@ -293,6 +297,9 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	}
 	if opts.JSONOutput {
 		cfg.JSONOutput = true
+	}
+	if opts.Plain {
+		cfg.Plain = true
 	}
 
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
