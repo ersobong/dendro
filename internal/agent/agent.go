@@ -187,11 +187,7 @@ func compactArgsPreview(raw string, maxRunes int) string {
 	if compact == "" || maxRunes <= 0 {
 		return compact
 	}
-	runes := []rune(compact)
-	if len(runes) <= maxRunes {
-		return compact
-	}
-	return string(runes[:maxRunes]) + "..."
+	return truncateRunes(compact, maxRunes)
 }
 
 // ResetHistory clears prior conversation turns while retaining the system prompt.
@@ -391,6 +387,21 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 		}
 
 		for _, tc := range msg.ToolCalls {
+			if err := ctx.Err(); err != nil {
+				rollback()
+				a.emit(AgentEvent{
+					Type:     EventError,
+					Turn:     turn,
+					Duration: time.Since(askStart),
+					IsError:  true,
+					Message:  err.Error(),
+				})
+				return AnswerResult{
+					TurnsUsed: turn - 1,
+					ToolCalls: totalToolCalls,
+					ToolTrace: trace,
+				}, err
+			}
 			totalToolCalls++
 			a.emit(AgentEvent{
 				Type:      EventToolStart,

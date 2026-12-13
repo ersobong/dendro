@@ -31,6 +31,10 @@ func TestDefaultFilenameAndNormalizeExportPath(t *testing.T) {
 		{"report.markdown", "report.markdown"},
 		{"report.MARKDOWN", "report.MARKDOWN"},
 		{"report.txt", "report.txt.md"},
+		{"exports/", "exports/" + wantDefault},
+		{`exports\\`, `exports\\` + wantDefault},
+		{".", wantDefault},
+		{"..", filepath.Join("..", wantDefault)},
 	}
 	for _, tc := range cases {
 		if got := NormalizeExportPath(tc.in, now); got != tc.want {
@@ -57,35 +61,15 @@ func TestRenderMarkdownIncludeToolsAndCleanMode(t *testing.T) {
 	})
 
 	emptyMD := rec.RenderMarkdown(ExportOptions{IncludeTools: true, ExportedAt: exported})
-	if !strings.Contains(emptyMD, "# Dendro Chat Transcript") {
-		t.Fatalf("missing title in empty transcript:\n%s", emptyMD)
-	}
-	if !strings.Contains(emptyMD, "_No conversation turns recorded._") {
-		t.Fatalf("missing empty turns note:\n%s", emptyMD)
+	if !strings.Contains(emptyMD, "# Dendro Chat Transcript") || !strings.Contains(emptyMD, "_No conversation turns recorded._") {
+		t.Fatalf("unexpected empty transcript:\n%s", emptyMD)
 	}
 
 	trace := []agent.ToolExecution{
-		{
-			ToolCallID: "tc1",
-			Name:       "get_log_overview",
-			Arguments:  "{}",
-			Output:     `{"total_files":3}`,
-			IsError:    false,
-		},
-		{
-			ToolCallID: "tc2",
-			Name:       "query_logs",
-			Arguments:  `{"regex":"[bad"}`,
-			Output:     `{"error":"invalid regex"}`,
-			IsError:    true,
-		},
+		{ToolCallID: "tc1", Name: "get_log_overview", Arguments: "{}", Output: `{"total_files":3}`, IsError: false},
+		{ToolCallID: "tc2", Name: "query_logs", Arguments: `{"regex":"[bad"}`, Output: `{"error":"invalid regex"}`, IsError: true},
 	}
-	rec.AddTurn(
-		"Why did auth fail?",
-		"Auth failed for alice at [auth.log:2] due to bad_token.",
-		trace,
-		250*time.Millisecond,
-	)
+	rec.AddTurn("Why did auth fail?", "Auth failed for alice at [auth.log:2] due to bad_token.", trace, 250*time.Millisecond)
 
 	withTools := rec.RenderMarkdown(ExportOptions{IncludeTools: true, ExportedAt: exported})
 	for _, want := range []string{
@@ -99,15 +83,15 @@ func TestRenderMarkdownIncludeToolsAndCleanMode(t *testing.T) {
 		"65536",
 		"2026-05-10T22:15:00Z",
 		"## Turn 1 — User",
-		"Why did auth fail?",
+		"_Timestamp: ",
+		"_\n\nWhy did auth fail?",
 		"### Assistant",
-		"[auth.log:2]",
+		"_Duration: 250ms | Tool Calls: 2_\n\nAuth failed for alice at [auth.log:2] due to bad_token.",
 		"<details>",
 		"<summary>Tool Calls (2)</summary>",
-		"get_log_overview",
-		"query_logs",
-		"**Status**: ok",
-		"**Status**: error",
+		"**Tool 1: `get_log_overview`** (ok)",
+		"**Tool 2: `query_logs`** (error)",
+		"```json\n{}",
 		"</details>",
 	} {
 		if !strings.Contains(withTools, want) {
@@ -121,39 +105,49 @@ func TestRenderMarkdownIncludeToolsAndCleanMode(t *testing.T) {
 			t.Errorf("clean mode should not contain %q:\n%s", forbidden, cleanMD)
 		}
 	}
-	for _, want := range []string{"# Dendro Chat Transcript", "Why did auth fail?", "[auth.log:2]"} {
+	for _, want := range []string{"# Dendro Chat Transcript", "Why did auth fail?", "[auth.log:2]", "_Duration: 250ms | Tool Calls: 2_\n\nAuth failed"} {
 		if !strings.Contains(cleanMD, want) {
 			t.Errorf("clean mode missing %q:\n%s", want, cleanMD)
 		}
 	}
 }
 
-func TestSafeCodeFenceEscaping(t *testing.T) {
+func TestSafeCodeFenceEscapingAndPlainPayloads(t *testing.T) {
 	rec := NewRecorder(SessionMeta{TargetPath: "logs", Model: "m"})
-	tripleOut := "line1\n```\ninside triple\n```\nline2"
-	quadOut := "line1\n````\ninside quad\n````\nline2"
+	bt3 := strings.Repeat("`", 3)
+	bt4 := strings.Repeat("`", 4)
+	bt5 := strings.Repeat("`", 5)
+	tripleOut := "line1\n" + bt3 + "\ninside triple\n" + bt3 + "\nline2"
+	quadOut := "line1\n" + bt4 + "\ninside quad\n" + bt4 + "\nline2"
+	detailsOut := "raw log line\n</details>\nafter closing tag"
 
 	rec.AddTurn("Check fences", "Observed [app.log:1].", []agent.ToolExecution{
-		{Name: "query_logs", Arguments: `{"q":"triple"}`, Output: tripleOut},
+		{Name: "query_logs", Arguments: `{not-json`, Output: tripleOut},
 		{Name: "query_logs", Arguments: `{"q":"quad"}`, Output: quadOut},
+		{Name: "get_log_context", Arguments: `{"file":"app.log"}`, Output: detailsOut},
 	}, 10*time.Millisecond)
 
 	md := rec.RenderMarkdown(ExportOptions{IncludeTools: true, ExportedAt: time.Now().UTC()})
-	if !strings.Contains(md, "````\n"+tripleOut+"\n````") {
+	if !strings.Contains(md, bt3+"\n{not-json\n"+bt3) {
+		t.Fatalf("expected plain non-json fence for malformed JSON arguments:\n%s", md)
+	}
+	if !strings.Contains(md, bt4+"\n"+tripleOut+"\n"+bt4) {
 		t.Fatalf("expected 4-backtick fence around triple-backtick payload:\n%s", md)
 	}
-	if !strings.Contains(md, "`````\n"+quadOut+"\n`````") {
+	if !strings.Contains(md, bt5+"\n"+quadOut+"\n"+bt5) {
 		t.Fatalf("expected 5-backtick fence around quad-backtick payload:\n%s", md)
+	}
+	if !strings.Contains(md, bt3+"\n"+detailsOut+"\n"+bt3) {
+		t.Fatalf("expected payload containing </details> preserved inside fence:\n%s", md)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(md), "</details>") {
+		t.Fatalf("expected outer </details> closing tag at end:\n%s", md)
 	}
 }
 
 func TestResetAndDefensiveCloning(t *testing.T) {
 	formats := []string{"syslog"}
-	rec := NewRecorder(SessionMeta{
-		TargetPath: "logs",
-		Formats:    formats,
-		Model:      "test-model",
-	})
+	rec := NewRecorder(SessionMeta{TargetPath: "logs", Formats: formats, Model: "test-model"})
 	formats[0] = "mutated"
 
 	metaCopy := rec.Meta()
@@ -198,18 +192,13 @@ func TestWriteMarkdownFile(t *testing.T) {
 
 	exportedAt := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
 	rawPath := filepath.Join(dir, "sub", "session-export")
-	writtenPath, err := rec.WriteMarkdownFile(rawPath, ExportOptions{
-		IncludeTools: true,
-		ExportedAt:   exportedAt,
-	})
+	writtenPath, err := rec.WriteMarkdownFile(rawPath, ExportOptions{IncludeTools: true, ExportedAt: exportedAt})
 	if err != nil {
 		t.Fatalf("WriteMarkdownFile: %v", err)
 	}
-	wantPath := rawPath + ".md"
-	if writtenPath != wantPath {
+	if wantPath := rawPath + ".md"; writtenPath != wantPath {
 		t.Fatalf("writtenPath = %q, want %q", writtenPath, wantPath)
 	}
-
 	data, err := os.ReadFile(writtenPath)
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)

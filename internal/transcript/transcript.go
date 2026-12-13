@@ -49,7 +49,6 @@ type Recorder struct {
 
 // NewRecorder creates a new Recorder with the given metadata.
 func NewRecorder(meta SessionMeta) *Recorder {
-	// Defensive clone of Formats slice.
 	formats := make([]string, len(meta.Formats))
 	copy(formats, meta.Formats)
 	meta.Formats = formats
@@ -120,28 +119,26 @@ func (r *Recorder) RenderMarkdown(opts ExportOptions) string {
 	var b strings.Builder
 	b.WriteString("# Dendro Chat Transcript\n\n")
 
-	// Session metadata
 	meta := r.meta
 	if meta.Version != "" {
-		b.WriteString(fmt.Sprintf("- **Version**: %s\n", meta.Version))
+		fmt.Fprintf(&b, "- **Version**: %s\n", meta.Version)
 	}
 	if meta.Build != "" {
-		b.WriteString(fmt.Sprintf("- **Build**: %s\n", meta.Build))
+		fmt.Fprintf(&b, "- **Build**: %s\n", meta.Build)
 	}
 	if meta.Commit != "" {
-		b.WriteString(fmt.Sprintf("- **Commit**: %s\n", meta.Commit))
+		fmt.Fprintf(&b, "- **Commit**: %s\n", meta.Commit)
 	}
-	b.WriteString(fmt.Sprintf("- **Started (UTC)**: %s\n", meta.StartedAt.UTC().Format(time.RFC3339)))
-	b.WriteString(fmt.Sprintf("- **Exported (UTC)**: %s\n", exportedAt.Format(time.RFC3339)))
-	b.WriteString(fmt.Sprintf("- **Target Path**: %s\n", meta.TargetPath))
-	b.WriteString(fmt.Sprintf("- **Indexed Scope**: %d file(s), %d line(s)\n", meta.TotalFiles, meta.TotalLines))
+	fmt.Fprintf(&b, "- **Started (UTC)**: %s\n", meta.StartedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "- **Exported (UTC)**: %s\n", exportedAt.Format(time.RFC3339))
+	fmt.Fprintf(&b, "- **Target Path**: %s\n", meta.TargetPath)
+	fmt.Fprintf(&b, "- **Indexed Scope**: %d file(s), %d line(s)\n", meta.TotalFiles, meta.TotalLines)
 	if len(meta.Formats) > 0 {
-		b.WriteString(fmt.Sprintf("- **Formats**: %s\n", strings.Join(meta.Formats, ", ")))
+		fmt.Fprintf(&b, "- **Formats**: %s\n", strings.Join(meta.Formats, ", "))
 	} else {
 		b.WriteString("- **Formats**: none\n")
 	}
-	b.WriteString(fmt.Sprintf("- **Model**: %s (Context Window: %d)\n", meta.Model, meta.ContextWindow))
-	b.WriteString("\n")
+	fmt.Fprintf(&b, "- **Model**: %s (Context Window: %d)\n\n", meta.Model, meta.ContextWindow)
 
 	if len(r.turns) == 0 {
 		b.WriteString("_No conversation turns recorded._\n")
@@ -149,43 +146,40 @@ func (r *Recorder) RenderMarkdown(opts ExportOptions) string {
 	}
 
 	for _, t := range r.turns {
-		b.WriteString(fmt.Sprintf("## Turn %d — User\n", t.Index))
-		b.WriteString(fmt.Sprintf("_Timestamp: %s_\n", t.Timestamp.UTC().Format(time.RFC3339)))
+		fmt.Fprintf(&b, "## Turn %d — User\n", t.Index)
+		fmt.Fprintf(&b, "_Timestamp: %s_\n\n", t.Timestamp.UTC().Format(time.RFC3339))
 		b.WriteString(t.Question + "\n\n")
 		b.WriteString("### Assistant\n")
 		if t.Duration > 0 || len(t.ToolTrace) > 0 {
-			b.WriteString(fmt.Sprintf("_Duration: %s | Tool Calls: %d_\n", t.Duration.String(), len(t.ToolTrace)))
+			fmt.Fprintf(&b, "_Duration: %s | Tool Calls: %d_\n\n", t.Duration.String(), len(t.ToolTrace))
 		}
 		b.WriteString(t.Answer + "\n\n")
 
 		if opts.IncludeTools && len(t.ToolTrace) > 0 {
 			b.WriteString("<details>\n")
-			b.WriteString(fmt.Sprintf("<summary>Tool Calls (%d)</summary>\n\n", len(t.ToolTrace)))
+			fmt.Fprintf(&b, "<summary>Tool Calls (%d)</summary>\n\n", len(t.ToolTrace))
 			for i, tc := range t.ToolTrace {
-				b.WriteString(fmt.Sprintf("**Tool %d**: %s\n", i+1, tc.Name))
 				status := "ok"
 				if tc.IsError {
 					status = "error"
 				}
-				b.WriteString(fmt.Sprintf("- **Status**: %s\n", status))
+				fmt.Fprintf(&b, "**Tool %d: `%s`** (%s)\n", i+1, tc.Name, status)
 
-				// Arguments block
 				argsFence := safeFence(tc.Arguments)
 				argsLang := ""
 				if json.Valid([]byte(strings.TrimSpace(tc.Arguments))) {
 					argsLang = "json"
 				}
 				b.WriteString("- **Arguments**:\n")
-				b.WriteString(fmt.Sprintf("%s%s\n%s\n%s\n\n", argsFence, argsLang, strings.TrimRight(tc.Arguments, "\r\n"), argsFence))
+				fmt.Fprintf(&b, "%s%s\n%s\n%s\n\n", argsFence, argsLang, strings.TrimRight(tc.Arguments, "\r\n"), argsFence)
 
-				// Output block
 				outFence := safeFence(tc.Output)
 				outLang := ""
 				if json.Valid([]byte(strings.TrimSpace(tc.Output))) {
 					outLang = "json"
 				}
 				b.WriteString("- **Output**:\n")
-				b.WriteString(fmt.Sprintf("%s%s\n%s\n%s\n\n", outFence, outLang, strings.TrimRight(tc.Output, "\r\n"), outFence))
+				fmt.Fprintf(&b, "%s%s\n%s\n%s\n\n", outFence, outLang, strings.TrimRight(tc.Output, "\r\n"), outFence)
 			}
 			b.WriteString("</details>\n\n")
 		}
@@ -229,6 +223,12 @@ func NormalizeExportPath(path string, now time.Time) string {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return DefaultFilename(now)
+	}
+	if strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\") || strings.HasSuffix(trimmed, string(os.PathSeparator)) {
+		return trimmed + DefaultFilename(now)
+	}
+	if trimmed == "." || trimmed == ".." {
+		return filepath.Join(trimmed, DefaultFilename(now))
 	}
 	ext := strings.ToLower(filepath.Ext(trimmed))
 	if ext != ".md" && ext != ".markdown" {
