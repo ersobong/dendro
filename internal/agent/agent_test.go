@@ -1619,3 +1619,175 @@ func TestAgentEVTX_AllToolsAndCitations(t *testing.T) {
 		t.Fatalf("unexpected Ask result: %+v", res)
 	}
 }
+
+func TestAgentAskLifecycleEvents(t *testing.T) {
+	st := setupTestStore(t, false)
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if turn.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				ID: "ev-1",
+				Choices: []llm.Choice{{
+					FinishReason: "tool_calls",
+					Message: llm.Message{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{{
+							ID:       "tc_ev_1",
+							Type:     "function",
+							Function: llm.FunctionCall{Name: "get_log_overview", Arguments: "{}"},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+			ID: "ev-2",
+			Choices: []llm.Choice{{
+				FinishReason: "stop",
+				Message:      llm.Message{Role: "assistant", Content: "Auth failure observed at [auth.log:2]."},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	var events []AgentEvent
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+	ag, err := New(st, client, AgentOptions{OnEvent: func(ev AgentEvent) { events = append(events, ev) }})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := ag.Ask(context.Background(), "Summarize auth failures")
+	if err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+	if res.TurnsUsed != 2 || res.ToolCalls != 1 {
+		t.Fatalf("unexpected AnswerResult: %+v", res)
+	}
+	wantTypes := []AgentEventType{EventLLMStart, EventToolStart, EventToolEnd, EventLLMStart, EventComplete}
+	if len(events) != len(wantTypes) {
+		t.Fatalf("got %d events (%+v), want %d", len(events), events, len(wantTypes))
+	}
+	for i, want := range wantTypes {
+		if events[i].Type != want || events[i].Timestamp.IsZero() {
+			t.Fatalf("event[%d] = %+v, want type %q with non-zero timestamp", i, events[i], want)
+		}
+	}
+	if events[0].Turn != 1 || events[1].Turn != 1 || events[2].Turn != 1 || events[3].Turn != 2 || events[4].Turn != 2 {
+		t.Fatalf("unexpected event turns: %+v", events)
+	}
+	if events[1].ToolName != "get_log_overview" || events[1].Arguments != "{}" {
+		t.Fatalf("unexpected EventToolStart: %+v", events[1])
+	}
+	if events[2].ToolName != "get_log_overview" || events[2].IsError {
+		t.Fatalf("unexpected EventToolEnd: %+v", events[2])
+	}
+	if events[4].IsError || events[4].Message == "" {
+		t.Fatalf("unexpected EventComplete: %+v", events[4])
+	}
+}
+
+func TestAgentAskOnEventNilBackwardsCompatible(t *testing.T) {
+	st := setupTestStore(t, false)
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if turn.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				ID: "nil-1",
+				Choices: []llm.Choice{{
+					FinishReason: "tool_calls",
+					Message: llm.Message{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{{
+							ID:       "tc_nil_1",
+							Type:     "function",
+							Function: llm.FunctionCall{Name: "get_log_overview", Arguments: "{}"},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+			ID: "nil-2",
+			Choices: []llm.Choice{{
+				FinishReason: "stop",
+				Message:      llm.Message{Role: "assistant", Content: "Done [auth.log:1]."},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+	ag, err := New(st, client, AgentOptions{OnEvent: nil})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := ag.Ask(context.Background(), "Check logs")
+	if err != nil {
+		t.Fatalf("Ask with nil OnEvent: %v", err)
+	}
+	if res.TurnsUsed != 2 || res.ToolCalls != 1 || res.Answer != "Done [auth.log:1]." {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestAgentAskContextCancelEmitsErrorAndRollsBack(t *testing.T) {
+	st := setupTestStore(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if reqCount.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				ID: "ok-1",
+				Choices: []llm.Choice{{
+					FinishReason: "stop",
+					Message:      llm.Message{Role: "assistant", Content: "First answer [auth.log:1]."},
+				}},
+			})
+			return
+		}
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	var events []AgentEvent
+	client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+	ag, err := New(st, client, AgentOptions{OnEvent: func(ev AgentEvent) { events = append(events, ev) }})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := ag.Ask(context.Background(), "First question"); err != nil {
+		t.Fatalf("initial Ask: %v", err)
+	}
+	histBeforeCancel := ag.History()
+	events = nil
+
+	if _, err = ag.Ask(ctx, "Cancelled question"); err == nil {
+		t.Fatal("expected error on cancelled context, got nil")
+	}
+	histAfterCancel := ag.History()
+	if len(histAfterCancel) != len(histBeforeCancel) {
+		t.Fatalf("history changed after rollback: got %d, want %d", len(histAfterCancel), len(histBeforeCancel))
+	}
+	for _, m := range histAfterCancel {
+		if strings.Contains(m.Content, "Cancelled question") {
+			t.Fatalf("uncommitted user message remained in history: %+v", m)
+		}
+	}
+	if len(events) != 2 || events[0].Type != EventLLMStart || events[1].Type != EventError {
+		t.Fatalf("expected [EventLLMStart, EventError], got %+v", events)
+	}
+	if !events[1].IsError || events[1].Message == "" || events[1].Timestamp.IsZero() {
+		t.Fatalf("unexpected EventError: %+v", events[1])
+	}
+}
