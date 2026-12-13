@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -57,8 +58,11 @@ type askResultMsg struct {
 
 // Model implements tea.Model for the 3-zone Dendro chat interface.
 type Model struct {
-	ctx  context.Context
-	opts Options
+	ctx       context.Context
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	askWG     *sync.WaitGroup
+	opts      Options
 
 	styles    Styles
 	viewport  viewport.Model
@@ -90,25 +94,28 @@ func NewModel(ctx context.Context, opts Options) *Model {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runCtx, runCancel := context.WithCancel(ctx)
 	st := DefaultStyles()
 
 	ta := textarea.New()
 	ta.Placeholder = "Ask about your logs, or type /help (? for shortcuts)..."
 	ta.ShowLineNumbers = false
 	ta.SetHeight(3)
-	ta.SetWidth(76)
+	ta.SetWidth(74)
 	ta.Focus()
 
-	vp := viewport.New(80, 16)
+	vp := viewport.New(80, 15)
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = st.ToolSpinner
 
 	insp := NewInspector()
-	insp.SetSize(74, 16)
 
 	m := &Model{
 		ctx:        ctx,
+		runCtx:     runCtx,
+		runCancel:  runCancel,
+		askWG:      &sync.WaitGroup{},
 		opts:       opts,
 		styles:     st,
 		viewport:   vp,
@@ -123,11 +130,25 @@ func NewModel(ctx context.Context, opts Options) *Model {
 	m.entries = append(m.entries, transcriptEntry{
 		System: "Dendro chat ready. Press ? for keybindings, Tab for log/schema inspector, Ctrl+E to export Markdown.",
 	})
-	m.refreshViewport()
+	m.recalcLayout()
 	return m
 }
 
-// Run starts the full-screen Bubble Tea TUI program.
+// Shutdown cancels any active turn/program context and waits for in-flight Ask goroutines to finish.
+func (m *Model) Shutdown() {
+	if m.cancelTurn != nil {
+		m.cancelTurn()
+		m.cancelTurn = nil
+	}
+	if m.runCancel != nil {
+		m.runCancel()
+	}
+	if m.askWG != nil {
+		m.askWG.Wait()
+	}
+}
+
+// Run starts the full-screen Bubble Tea TUI program and waits for in-flight work before returning.
 func Run(ctx context.Context, opts Options) error {
 	if opts.Agent == nil {
 		return errors.New("agent must not be nil")
@@ -136,14 +157,15 @@ func Run(ctx context.Context, opts Options) error {
 		ctx = context.Background()
 	}
 	m := NewModel(ctx, opts)
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(m.runCtx))
 	_, err := p.Run()
+	m.Shutdown()
 	return err
 }
 
 // Init starts cursor blink and optional AgentEvent subscription.
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(textarea.Blink, waitForEventCmd(m.ctx, m.opts.EventCh))
+	return tea.Batch(textarea.Blink, waitForEventCmd(m.runCtx, m.opts.EventCh))
 }
 
 func waitForEventCmd(ctx context.Context, ch <-chan agent.AgentEvent) tea.Cmd {
@@ -163,8 +185,11 @@ func waitForEventCmd(ctx context.Context, ch <-chan agent.AgentEvent) tea.Cmd {
 	}
 }
 
-func runAskCmd(ag Agent, ctx context.Context, question string) tea.Cmd {
+func runAskCmd(ag Agent, ctx context.Context, question string, wg *sync.WaitGroup) tea.Cmd {
 	return func() tea.Msg {
+		if wg != nil {
+			defer wg.Done()
+		}
 		start := time.Now()
 		res, err := ag.Ask(ctx, question)
 		return askResultMsg{
@@ -176,20 +201,27 @@ func runAskCmd(ag Agent, ctx context.Context, question string) tea.Cmd {
 	}
 }
 
+func (m *Model) triggerQuit() tea.Cmd {
+	if m.cancelTurn != nil {
+		m.cancelTurn()
+		m.cancelTurn = nil
+	}
+	if m.runCancel != nil {
+		m.runCancel()
+	}
+	return tea.Quit
+}
+
 // Update processes Bubble Tea messages.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width = max(20, msg.Width)
-		m.height = max(12, msg.Height)
-		m.viewport.Width = m.width
-		m.viewport.Height = max(3, m.height-9)
-		m.composer.SetWidth(max(16, m.width-4))
-		m.inspector.SetSize(max(20, m.width-6), max(5, m.height-8))
+		m.width = max(1, msg.Width)
+		m.height = max(1, msg.Height)
+		m.recalcLayout()
 		if m.showInspector {
 			m.inspector.Refresh(m.opts.Overview, m.opts.Schema, m.styles)
 		}
-		m.refreshViewport()
 		return m, nil
 
 	case tea.MouseMsg:
@@ -218,7 +250,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.refreshViewport()
 		}
-		return m, waitForEventCmd(m.ctx, m.opts.EventCh)
+		return m, waitForEventCmd(m.runCtx, m.opts.EventCh)
 
 	case askResultMsg:
 		m.busy = false
@@ -243,7 +275,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				ToolTrace: msg.result.ToolTrace,
 			})
 		}
-		m.refreshViewport()
+		m.recalcLayout()
 		return m, nil
 
 	case tea.KeyMsg:
@@ -260,6 +292,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if key == "ctrl+d" {
+		return m, m.triggerQuit()
+	}
 	if m.showHelp {
 		if key == "esc" || key == "?" || key == "q" || key == "enter" {
 			m.showHelp = false
@@ -290,9 +325,10 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			m.exportMode = false
 			m.performExport(m.exportInput)
-			m.refreshViewport()
+			m.recalcLayout()
 		case tea.KeyEsc:
 			m.exportMode = false
+			m.recalcLayout()
 		case tea.KeyBackspace:
 			if len(m.exportInput) > 0 {
 				_, size := utf8.DecodeLastRuneInString(m.exportInput)
@@ -310,6 +346,10 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		if m.busy && m.cancelTurn != nil {
 			m.cancelTurn()
+			if len(m.liveEvents) == 0 || m.liveEvents[len(m.liveEvents)-1] != "Cancelling turn..." {
+				m.liveEvents = append(m.liveEvents, "Cancelling turn...")
+			}
+			m.refreshViewport()
 			return m, nil
 		}
 		if m.composer.Value() != "" {
@@ -319,19 +359,19 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.entries = append(m.entries, transcriptEntry{System: "Press Ctrl+D or type /quit to exit."})
 		m.refreshViewport()
 		return m, nil
-	case "ctrl+d":
-		return m, tea.Quit
 	case "ctrl+t":
 		m.showToolsExpanded = !m.showToolsExpanded
 		m.refreshViewport()
 		return m, nil
 	case "tab", "f2":
 		m.showInspector = true
+		m.inspector.SetSize(m.width, m.height)
 		m.inspector.Refresh(m.opts.Overview, m.opts.Schema, m.styles)
 		return m, nil
 	case "ctrl+e":
 		m.exportMode = true
 		m.exportInput = transcript.DefaultFilename(time.Now())
+		m.recalcLayout()
 		return m, nil
 	case "?":
 		if strings.TrimSpace(m.composer.Value()) == "" {
@@ -394,10 +434,13 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.turnStart = time.Now()
 		m.liveEvents = nil
 		m.autoScroll = true
-		turnCtx, cancel := context.WithCancel(m.ctx)
+		turnCtx, cancel := context.WithCancel(m.runCtx)
 		m.cancelTurn = cancel
-		m.refreshViewport()
-		return m, tea.Batch(m.spinner.Tick, runAskCmd(m.opts.Agent, turnCtx, txt))
+		if m.askWG != nil {
+			m.askWG.Add(1)
+		}
+		m.recalcLayout()
+		return m, tea.Batch(m.spinner.Tick, runAskCmd(m.opts.Agent, turnCtx, txt, m.askWG))
 	}
 
 	var cmd tea.Cmd

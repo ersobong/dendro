@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"dendro/internal/agent"
 	"dendro/internal/transcript"
@@ -39,7 +40,8 @@ func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {
 		}
 		m.entries = append(m.entries, transcriptEntry{System: info})
 	case "/export":
-		m.performExport(strings.Join(parts[1:], " "))
+		rest := strings.TrimSpace(raw[len(parts[0]):])
+		m.performExport(rest)
 	case "/reset":
 		if m.opts.Agent != nil {
 			m.opts.Agent.ResetHistory()
@@ -52,7 +54,7 @@ func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {
 	case "/clear":
 		m.entries = nil
 	case "/quit", "/exit":
-		return m, tea.Quit
+		return m, m.triggerQuit()
 	default:
 		m.entries = append(m.entries, transcriptEntry{Error: fmt.Sprintf("unknown command: %s", parts[0])})
 	}
@@ -66,14 +68,10 @@ func (m *Model) performExport(rawArgs string) {
 		m.entries = append(m.entries, transcriptEntry{Error: "transcript recorder unavailable"})
 		return
 	}
-	clean := false
-	path := ""
-	for _, tok := range strings.Fields(rawArgs) {
-		if tok == "--clean" {
-			clean = true
-		} else if path == "" {
-			path = tok
-		}
+	path, clean, err := transcript.ParseExportArgs(rawArgs)
+	if err != nil {
+		m.entries = append(m.entries, transcriptEntry{Error: fmt.Sprintf("export failed: %v", err)})
+		return
 	}
 	outPath, err := m.opts.Recorder.WriteMarkdownFile(path, transcript.ExportOptions{
 		IncludeTools: !clean,
@@ -92,10 +90,87 @@ func (m *Model) performExport(rawArgs string) {
 	})
 }
 
+func (m *Model) bottomBoxStyle() lipgloss.Style {
+	box := m.styles.ComposerBox
+	if m.exportMode {
+		box = m.styles.ExportPromptBox
+	} else if m.busy {
+		box = m.styles.ComposerBusyBox
+	}
+	if m.height < 14 {
+		box = box.Padding(0, 1)
+	}
+	return box
+}
+
+func (m *Model) recalcLayout() {
+	if m.height < 16 {
+		m.composer.SetHeight(1)
+	} else {
+		m.composer.SetHeight(3)
+	}
+	box := m.bottomBoxStyle()
+	frameW, _ := box.GetFrameSize()
+	m.composer.SetWidth(max(1, m.width-frameW))
+	m.inspector.SetSize(m.width, m.height)
+
+	topH := lipgloss.Height(m.renderTopBar())
+	botH := lipgloss.Height(m.renderBottom())
+	footH := lipgloss.Height(m.renderFooter())
+	m.viewport.Width = max(1, m.width)
+	m.viewport.Height = max(1, m.height-topH-botH-footH)
+	m.refreshViewport()
+}
+
+func (m *Model) renderTopBar() string {
+	formats := sortedKeys(m.opts.Overview.FormatCounts)
+	fmtLabel := "none"
+	if len(formats) > 0 {
+		fmtLabel = strings.Join(formats, ",")
+	}
+	cwLabel := formatContextWindow(m.opts.ContextWindow)
+	status := fmt.Sprintf(
+		"%s %s | %s %d %s %d | %s%s | %s%s (%s) | %s %d",
+		m.styles.TopBarKey.Render("Target:"), m.opts.TargetPath,
+		m.styles.TopBarKey.Render("Files:"), m.opts.Overview.TotalFiles,
+		m.styles.TopBarKey.Render("Lines:"), m.opts.Overview.TotalLines,
+		"", fmtLabel,
+		"", m.opts.ModelName, cwLabel,
+		m.styles.TopBarKey.Render("Turns:"), m.turnCounter,
+	)
+	status = strings.ReplaceAll(status, "\n", " ")
+	w := max(1, m.width)
+	return m.styles.TopBar.MaxWidth(w).MaxHeight(1).Render(ansi.Truncate(status, w, ""))
+}
+
+func (m *Model) renderBottom() string {
+	box := m.bottomBoxStyle()
+	frameW, _ := box.GetFrameSize()
+	innerW := max(1, m.width-frameW)
+	if m.exportMode {
+		prompt := ansi.Truncate(fmt.Sprintf("Export path (--clean supported): %s_", m.exportInput), innerW, "")
+		return box.MaxWidth(max(1, m.width)).Render(prompt)
+	}
+	return box.MaxWidth(max(1, m.width)).Render(m.composer.View())
+}
+
+func (m *Model) renderFooter() string {
+	hints := m.styles.FooterKey.Render("Enter") + " Send " +
+		m.styles.FooterKey.Render("Tab") + " Inspector " +
+		m.styles.FooterKey.Render("Ctrl+T") + " Tools " +
+		m.styles.FooterKey.Render("Ctrl+E") + " Export " +
+		m.styles.FooterKey.Render("Ctrl+C") + " Cancel " +
+		m.styles.FooterKey.Render("Ctrl+D") + " Quit " +
+		m.styles.FooterKey.Render("?") + " Help"
+	hints = strings.ReplaceAll(hints, "\n", " ")
+	w := max(1, m.width)
+	return m.styles.FooterBar.MaxWidth(w).MaxHeight(1).Render(ansi.Truncate(hints, w, ""))
+}
+
 func (m *Model) refreshViewport() {
 	wrapW := m.viewport.Width - 2
 	if wrapW < 20 {
-		wrapW = 20
+		wrapW = max(1, m.viewport.Width)
 	}
 	var sb strings.Builder
 	for _, e := range m.entries {
@@ -149,54 +224,17 @@ func (m *Model) refreshViewport() {
 
 // View renders the active 3-zone TUI or active overlay.
 func (m *Model) View() string {
+	w := max(1, m.width)
+	h := max(1, m.height)
 	if m.showInspector {
 		return m.inspector.View(m.styles)
 	}
 	if m.showHelp {
-		return m.renderHelpOverlay()
+		return lipgloss.NewStyle().MaxWidth(w).MaxHeight(h).Render(m.renderHelpOverlay())
 	}
 
-	formats := sortedKeys(m.opts.Overview.FormatCounts)
-	fmtLabel := "none"
-	if len(formats) > 0 {
-		fmtLabel = strings.Join(formats, ",")
-	}
-	cwLabel := formatContextWindow(m.opts.ContextWindow)
-	status := fmt.Sprintf(
-		"%s %s  |  %s %d  %s %d  |  %s %s  |  %s %s (%s)  |  %s %d",
-		m.styles.TopBarKey.Render("Target:"), m.opts.TargetPath,
-		m.styles.TopBarKey.Render("Files:"), m.opts.Overview.TotalFiles,
-		m.styles.TopBarKey.Render("Lines:"), m.opts.Overview.TotalLines,
-		m.styles.TopBarKey.Render("Formats:"), fmtLabel,
-		m.styles.TopBarKey.Render("Model:"), m.opts.ModelName, cwLabel,
-		m.styles.TopBarKey.Render("Turns:"), m.turnCounter,
-	)
-	topBar := m.styles.TopBar.Width(m.width).Render(status)
-
-	var bottom string
-	if m.exportMode {
-		prompt := fmt.Sprintf("Export Markdown path (supports --clean): %s_", m.exportInput)
-		bottom = m.styles.ExportPromptBox.Width(max(20, m.width-2)).Render(prompt)
-	} else {
-		compStyle := m.styles.ComposerBox
-		if m.busy {
-			compStyle = m.styles.ComposerBusyBox
-		}
-		bottom = compStyle.Width(max(20, m.width-2)).Render(m.composer.View())
-	}
-
-	footer := m.styles.FooterBar.Width(m.width).Render(
-		m.styles.FooterKey.Render("Enter") + " Send  " +
-			m.styles.FooterKey.Render("Alt+Enter") + " Newline  " +
-			m.styles.FooterKey.Render("Tab") + " Inspector  " +
-			m.styles.FooterKey.Render("Ctrl+T") + " Tools  " +
-			m.styles.FooterKey.Render("Ctrl+E") + " Export  " +
-			m.styles.FooterKey.Render("Ctrl+C") + " Cancel  " +
-			m.styles.FooterKey.Render("Ctrl+D") + " Quit  " +
-			m.styles.FooterKey.Render("?") + " Help",
-	)
-
-	return lipgloss.JoinVertical(lipgloss.Left, topBar, m.viewport.View(), bottom, footer)
+	view := lipgloss.JoinVertical(lipgloss.Left, m.renderTopBar(), m.viewport.View(), m.renderBottom(), m.renderFooter())
+	return lipgloss.NewStyle().MaxWidth(w).MaxHeight(h).Render(view)
 }
 
 func (m *Model) renderHelpOverlay() string {
@@ -205,7 +243,6 @@ func (m *Model) renderHelpOverlay() string {
 		"",
 		"Keybindings:",
 		"  Enter             Submit prompt or slash command",
-		"  Alt+Enter         Insert newline in composer",
 		"  Up / Down         Cycle prompt history (at top/bottom line)",
 		"  PgUp/PgDn/Mouse   Scroll transcript viewport",
 		"  Tab / F2          Toggle Inspector overlay (Overview / Files / Schema)",
@@ -221,7 +258,7 @@ func (m *Model) renderHelpOverlay() string {
 		"",
 		m.styles.Muted.Render("Press Esc, ?, q, or Enter to close."),
 	}
-	return m.styles.OverlayBox.Render(strings.Join(lines, "\n"))
+	return m.styles.OverlayBox.MaxWidth(max(1, m.width)).MaxHeight(max(1, m.height)).Render(strings.Join(lines, "\n"))
 }
 
 func formatAgentEvent(ev agent.AgentEvent) string {

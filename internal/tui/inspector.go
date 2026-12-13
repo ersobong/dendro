@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"dendro/internal/parser"
 	"dendro/internal/schema"
@@ -16,12 +17,6 @@ import (
 )
 
 // InspectorTab represents the active tab in the inspector overlay.
-// The String method returns a human‑readable name.
-//
-// The order of the constants determines the tab navigation order.
-//
-//go:generate stringer -type=InspectorTab
-
 type InspectorTab int
 
 const (
@@ -44,12 +39,6 @@ func (t InspectorTab) String() string {
 }
 
 // Inspector holds the state for the overlay inspector.
-// It contains a viewport for scrolling content and tracks the active tab.
-// Width and Height are used to size the viewport.
-//
-// The inspector is intentionally lightweight; it only renders text
-// and delegates scrolling to the viewport component.
-
 type Inspector struct {
 	ActiveTab InspectorTab
 	vp        viewport.Model
@@ -65,12 +54,19 @@ func NewInspector() Inspector {
 	return Inspector{ActiveTab: TabOverview, vp: vp}
 }
 
-// SetSize updates the inspector viewport dimensions.
+// SetSize updates the inspector dimensions, subtracting border/padding and header/footer chrome.
 func (i *Inspector) SetSize(width, height int) {
-	i.Width = width
-	i.Height = height
-	i.vp.Width = width
-	i.vp.Height = height
+	i.Width = max(1, width)
+	i.Height = max(1, height)
+	frameW, frameH := DefaultStyles().OverlayBox.GetFrameSize()
+	if i.Height < frameH+3 {
+		frameH = 2
+	}
+	if i.Width < frameW+6 {
+		frameW = 2
+	}
+	i.vp.Width = max(1, i.Width-frameW)
+	i.vp.Height = max(1, i.Height-frameH-2)
 }
 
 // Refresh updates the viewport content based on the current active tab.
@@ -85,22 +81,25 @@ func (i *Inspector) Refresh(ov store.OverviewReport, rep schema.SchemaReport, st
 	}
 }
 
-// SetTab changes the active tab and refreshes the content.
+// SetTab changes the active tab, resets scroll to top, and refreshes content.
 func (i *Inspector) SetTab(tab InspectorTab, ov store.OverviewReport, rep schema.SchemaReport, st Styles) {
 	i.ActiveTab = tab
 	i.Refresh(ov, rep, st)
+	i.vp.GotoTop()
 }
 
-// NextTab moves to the next tab, wrapping around.
+// NextTab moves to the next tab, resets scroll to top, and refreshes content.
 func (i *Inspector) NextTab(ov store.OverviewReport, rep schema.SchemaReport, st Styles) {
 	i.ActiveTab = (i.ActiveTab + 1) % 3
 	i.Refresh(ov, rep, st)
+	i.vp.GotoTop()
 }
 
-// PrevTab moves to the previous tab, wrapping around.
+// PrevTab moves to the previous tab, resets scroll to top, and refreshes content.
 func (i *Inspector) PrevTab(ov store.OverviewReport, rep schema.SchemaReport, st Styles) {
 	i.ActiveTab = (i.ActiveTab + 2) % 3
 	i.Refresh(ov, rep, st)
+	i.vp.GotoTop()
 }
 
 // Update forwards messages to the viewport.
@@ -110,9 +109,8 @@ func (i *Inspector) Update(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-// View renders the inspector overlay.
+// View renders the inspector overlay constrained to Width x Height.
 func (i *Inspector) View(st Styles) string {
-	// Header tabs
 	tabs := []string{"Overview", "Files", "Schema"}
 	var tabStr strings.Builder
 	for idx, name := range tabs {
@@ -126,15 +124,40 @@ func (i *Inspector) View(st Styles) string {
 		}
 	}
 
-	// Footer hint
-	hint := st.FooterDesc.Render("←/→ or 1/2/3 switch tabs • ↑/↓/PgUp/PgDn scroll • Esc close")
+	hint := st.FooterDesc.Render("←/→ or 1/2/3 switch tabs • ↑/↓/PgUp/PgDn scroll • Esc/Tab close")
 
-	// Combine
+	box := st.OverlayBox
+	frameW, frameH := box.GetFrameSize()
+	if i.Height > 0 && i.Height < frameH+3 {
+		box = box.Padding(0, 0)
+		frameW, frameH = box.GetFrameSize()
+	}
+	if i.Width > 0 && i.Width < frameW+6 {
+		box = box.Padding(0, 0)
+		frameW, frameH = box.GetFrameSize()
+	}
+
+	innerW := i.vp.Width
+	if i.Width > 0 {
+		innerW = max(1, i.Width-frameW)
+	}
+	innerH := i.vp.Height
+	if i.Height > 0 {
+		innerH = max(1, i.Height-frameH-2)
+	}
+	i.vp.Width = innerW
+	i.vp.Height = innerH
+
+	tabLine := ansi.Truncate(tabStr.String(), innerW, "")
+	hintLine := ansi.Truncate(hint, innerW, "")
 	body := i.vp.View()
-	return st.OverlayBox.Render(lipgloss.JoinVertical(lipgloss.Left, tabStr.String(), body, hint))
+	rendered := box.Render(lipgloss.JoinVertical(lipgloss.Left, tabLine, body, hintLine))
+	if i.Width > 0 && i.Height > 0 {
+		return lipgloss.NewStyle().MaxWidth(i.Width).MaxHeight(i.Height).Render(rendered)
+	}
+	return rendered
 }
 
-// formatOverview renders the overview tab content.
 func formatOverview(ov store.OverviewReport, st Styles) string {
 	var sb strings.Builder
 	sb.WriteString(st.Heading1.Render("Overview"))
@@ -145,21 +168,18 @@ func formatOverview(ov store.OverviewReport, st Styles) string {
 	sb.WriteString(fmt.Sprintf("  Total lines: %d\n", ov.TotalLines))
 	sb.WriteString(fmt.Sprintf("  Time range: %s to %s\n", formatTime(ov.MinTimestamp), formatTime(ov.MaxTimestamp)))
 
-	// Formats
 	sb.WriteString(st.Heading2.Render("Formats"))
 	sb.WriteString("\n")
 	for _, f := range sortedMap(ov.FormatCounts) {
 		sb.WriteString(fmt.Sprintf("  %s: %d\n", f, ov.FormatCounts[f]))
 	}
 
-	// Severity counts
 	sb.WriteString(st.Heading2.Render("Severity Counts"))
 	sb.WriteString("\n")
 	for _, s := range sortedSeverityMap(ov.SeverityCounts) {
 		sb.WriteString(fmt.Sprintf("  %s: %d\n", s, ov.SeverityCounts[parser.Severity(s)]))
 	}
 
-	// Warnings per file
 	sb.WriteString(st.Heading2.Render("Warnings"))
 	sb.WriteString("\n")
 	anyWarn := false
@@ -178,7 +198,6 @@ func formatOverview(ov store.OverviewReport, st Styles) string {
 	return sb.String()
 }
 
-// formatFiles renders the files tab content.
 func formatFiles(ov store.OverviewReport, st Styles) string {
 	var sb strings.Builder
 	sb.WriteString(st.Heading1.Render("Files"))
@@ -191,12 +210,12 @@ func formatFiles(ov store.OverviewReport, st Styles) string {
 		if len(f.Warnings) > 0 {
 			warnCol = strings.Join(f.Warnings, "; ")
 		}
-		sb.WriteString(fmt.Sprintf("  %-30s %-10s %-10d %-20s %-20s %s\n", f.RelPath, f.Format, f.LineCount, formatTime(f.MinTimestamp), formatTime(f.MaxTimestamp), warnCol))
+		sb.WriteString(fmt.Sprintf("  %-30s %-10s %-10d %-20s %-20s %s\n",
+			f.RelPath, f.Format, f.LineCount, formatTime(f.MinTimestamp), formatTime(f.MaxTimestamp), warnCol))
 	}
 	return sb.String()
 }
 
-// formatSchema renders the schema tab content.
 func formatSchema(rep schema.SchemaReport, st Styles) string {
 	var sb strings.Builder
 	sb.WriteString(st.Heading1.Render("Schema"))
@@ -230,7 +249,6 @@ func formatSchema(rep schema.SchemaReport, st Styles) string {
 	return sb.String()
 }
 
-// Helper: formatTime formats a time.Time or returns "n/a".
 func formatTime(t time.Time) string {
 	if t.IsZero() {
 		return "n/a"
@@ -238,7 +256,6 @@ func formatTime(t time.Time) string {
 	return t.Format(time.RFC3339)
 }
 
-// sortedMap returns a slice of keys sorted alphabetically.
 func sortedMap(m map[string]int) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -252,7 +269,6 @@ func sortedMapKeys(m map[string]int) []string {
 	return sortedMap(m)
 }
 
-// sortedSeverityMap returns a slice of severity keys sorted by string value.
 func sortedSeverityMap(m map[parser.Severity]int) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

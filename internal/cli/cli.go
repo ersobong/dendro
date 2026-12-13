@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"dendro/internal/agent"
 	"dendro/internal/config"
 	"dendro/internal/llm"
@@ -268,12 +270,7 @@ func isInteractiveTTY(stdin io.Reader, stdout io.Writer) bool {
 	if !okIn || !okOut {
 		return false
 	}
-	inInfo, errIn := inFile.Stat()
-	outInfo, errOut := outFile.Stat()
-	if errIn != nil || errOut != nil {
-		return false
-	}
-	return (inInfo.Mode()&os.ModeCharDevice) != 0 && (outInfo.Mode()&os.ModeCharDevice) != 0
+	return term.IsTerminal(inFile.Fd()) && term.IsTerminal(outFile.Fd())
 }
 
 // runChat handles the chat subcommand.
@@ -338,8 +335,7 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 			close(eventCh)
 			return fmt.Errorf("failed to create agent: %w", err)
 		}
-		defer close(eventCh)
-		return tui.Run(ctx, tui.Options{
+		err = tui.Run(ctx, tui.Options{
 			Agent:         ag,
 			Overview:      ov,
 			Schema:        rep,
@@ -351,6 +347,8 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 			TargetPath:    path,
 			EventCh:       eventCh,
 		})
+		close(eventCh)
+		return err
 	}
 
 	ag, err := agent.New(st, client, agent.AgentOptions{
@@ -393,14 +391,11 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 				case "/model":
 					fmt.Fprintf(stdout, "BaseURL: %s, Model: %s\n", cfg.BaseURL, cfg.Model)
 				case "/export":
-					clean := false
-					exportPath := ""
-					for _, tok := range parts[1:] {
-						if tok == "--clean" {
-							clean = true
-						} else if exportPath == "" {
-							exportPath = tok
-						}
+					rawArgs := strings.TrimSpace(trimmed[len(parts[0]):])
+					exportPath, clean, parseErr := transcript.ParseExportArgs(rawArgs)
+					if parseErr != nil {
+						fmt.Fprintf(stderr, "error: export failed: %v\n", parseErr)
+						break
 					}
 					outPath, expErr := rec.WriteMarkdownFile(exportPath, transcript.ExportOptions{
 						IncludeTools: !clean,

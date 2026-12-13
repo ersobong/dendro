@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"dendro/internal/agent"
 	"dendro/internal/parser"
@@ -289,5 +291,183 @@ func TestSlashResetAndClear(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if len(m.entries) != 0 {
 		t.Fatalf("expected /clear to empty entries, got %d", len(m.entries))
+	}
+}
+
+type blockingNotifyAgent struct {
+	started chan struct{}
+}
+
+func (b *blockingNotifyAgent) Ask(ctx context.Context, _ string) (agent.AnswerResult, error) {
+	close(b.started)
+	<-ctx.Done()
+	return agent.AnswerResult{}, ctx.Err()
+}
+
+func (b *blockingNotifyAgent) ResetHistory() {}
+
+func TestCtrlDDuringActiveTurnAndOverlays(t *testing.T) {
+	ag := &blockingNotifyAgent{started: make(chan struct{})}
+	m := NewModel(context.Background(), testOptions(ag, newTestRecorder()))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	m.composer.SetValue("long query")
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected cmd on submit")
+	}
+	resCh := make(chan tea.Msg, 1)
+	msg0 := cmd()
+	if bm, ok := msg0.(tea.BatchMsg); ok {
+		for _, sub := range bm {
+			if sub == nil {
+				continue
+			}
+			s := sub
+			go func() {
+				if out := s(); out != nil {
+					if ar, ok := out.(askResultMsg); ok {
+						resCh <- ar
+					}
+				}
+			}()
+		}
+	} else {
+		go func() { resCh <- msg0 }()
+	}
+	<-ag.started
+
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if quitCmd == nil {
+		t.Fatal("expected quitCmd on Ctrl+D")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatal("expected tea.QuitMsg on Ctrl+D during active turn")
+	}
+	m.Shutdown()
+
+	msg := <-resCh
+	resMsg, ok := msg.(askResultMsg)
+	if !ok || !errors.Is(resMsg.err, context.Canceled) {
+		t.Fatalf("expected cancelled askResultMsg after Ctrl+D shutdown, got %#v", msg)
+	}
+
+	m2 := NewModel(context.Background(), testOptions(&fakeAgent{}, newTestRecorder()))
+	m2.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if !m2.showInspector {
+		t.Fatal("expected inspector open")
+	}
+	_, q2 := m2.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if q2 == nil {
+		t.Fatal("expected Ctrl+D to quit from inspector overlay")
+	}
+	if _, ok := q2().(tea.QuitMsg); !ok {
+		t.Fatal("expected tea.QuitMsg on Ctrl+D inside overlay")
+	}
+}
+
+func TestSmallAnd80x24TerminalSizing(t *testing.T) {
+	sizes := [][2]int{{80, 24}, {20, 10}}
+	for _, sz := range sizes {
+		w, h := sz[0], sz[1]
+		m := NewModel(context.Background(), testOptions(&fakeAgent{}, newTestRecorder()))
+		m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		v := m.View()
+		if gotH := lipgloss.Height(v); gotH > h {
+			t.Fatalf("%dx%d normal view height=%d exceeds %d:\n%s", w, h, gotH, h, v)
+		}
+		if gotW := lipgloss.Width(v); gotW > w {
+			t.Fatalf("%dx%d normal view width=%d exceeds %d:\n%s", w, h, gotW, w, v)
+		}
+
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		iv := m.View()
+		if gotH := lipgloss.Height(iv); gotH > h {
+			t.Fatalf("%dx%d inspector view height=%d exceeds %d:\n%s", w, h, gotH, h, iv)
+		}
+		if gotW := lipgloss.Width(iv); gotW > w {
+			t.Fatalf("%dx%d inspector view width=%d exceeds %d:\n%s", w, h, gotW, w, iv)
+		}
+	}
+}
+
+func TestExportSpacesFlagsAndEmptyTranscript(t *testing.T) {
+	dir := t.TempDir()
+	rec := newTestRecorder()
+	m := NewModel(context.Background(), testOptions(&fakeAgent{}, rec))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// Empty transcript Ctrl+E export with quoted path containing spaces.
+	quotedTarget := filepath.Join(dir, "my logs", "empty session")
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
+	m.exportInput = `"` + quotedTarget + `"`
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	b, err := os.ReadFile(quotedTarget + ".md")
+	if err != nil {
+		t.Fatalf("read empty quoted export: %v", err)
+	}
+	if !strings.Contains(string(b), "_No conversation turns recorded._") {
+		t.Fatalf("expected empty transcript marker:\n%s", string(b))
+	}
+
+	// Unquoted path with spaces and --clean.
+	rec.AddTurn("Q", "A [app.log:1]", []agent.ToolExecution{{Name: "query_logs", Arguments: "{}", Output: "ok"}}, time.Millisecond)
+	unquotedTarget := filepath.Join(dir, "team notes", "clean report.md")
+	m.composer.SetValue("/export --clean " + unquotedTarget)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	bClean, err := os.ReadFile(unquotedTarget)
+	if err != nil {
+		t.Fatalf("read unquoted clean export: %v", err)
+	}
+	if strings.Contains(string(bClean), "<details>") || !strings.Contains(string(bClean), "[app.log:1]") {
+		t.Fatalf("unexpected clean export with spaces:\n%s", string(bClean))
+	}
+
+	// Unknown flag produces an error in view.
+	m.composer.SetValue("/export --badflag out.md")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.View(), "unknown export flag") {
+		t.Fatalf("expected unknown export flag error in view:\n%s", m.View())
+	}
+}
+
+func TestHelpOverlayAndPromptHistory(t *testing.T) {
+	m := NewModel(context.Background(), testOptions(&fakeAgent{res: agent.AnswerResult{Answer: "ok"}}, newTestRecorder()))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// '?' on empty composer toggles help overlay.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if !m.showHelp || !strings.Contains(m.View(), "Dendro TUI Keybindings") {
+		t.Fatalf("expected help overlay:\n%s", m.View())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.showHelp {
+		t.Fatal("expected Esc to close help overlay")
+	}
+
+	// Submit two prompts and navigate Up/Down history.
+	m.composer.SetValue("first question")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(askResultMsg{question: "first question", result: agent.AnswerResult{Answer: "ok"}})
+
+	m.composer.SetValue("second question")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(askResultMsg{question: "second question", result: agent.AnswerResult{Answer: "ok"}})
+
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.composer.Value(); got != "second question" {
+		t.Fatalf("Up #1 composer = %q, want %q", got, "second question")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.composer.Value(); got != "first question" {
+		t.Fatalf("Up #2 composer = %q, want %q", got, "first question")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if got := m.composer.Value(); got != "second question" {
+		t.Fatalf("Down #1 composer = %q, want %q", got, "second question")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if got := m.composer.Value(); got != "" {
+		t.Fatalf("Down #2 composer = %q, want empty", got)
 	}
 }
