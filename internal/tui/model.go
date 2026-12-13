@@ -157,9 +157,9 @@ func Run(ctx context.Context, opts Options) error {
 		ctx = context.Background()
 	}
 	m := NewModel(ctx, opts)
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(m.runCtx))
+	defer m.Shutdown()
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
 	_, err := p.Run()
-	m.Shutdown()
 	return err
 }
 
@@ -185,18 +185,13 @@ func waitForEventCmd(ctx context.Context, ch <-chan agent.AgentEvent) tea.Cmd {
 	}
 }
 
-func runAskCmd(ag Agent, ctx context.Context, question string, wg *sync.WaitGroup) tea.Cmd {
+func waitForAskResultCmd(ctx context.Context, resCh <-chan askResultMsg) tea.Cmd {
 	return func() tea.Msg {
-		if wg != nil {
-			defer wg.Done()
-		}
-		start := time.Now()
-		res, err := ag.Ask(ctx, question)
-		return askResultMsg{
-			question: question,
-			result:   res,
-			err:      err,
-			duration: time.Since(start),
+		select {
+		case res := <-resCh:
+			return res
+		case <-ctx.Done():
+			return nil
 		}
 	}
 }
@@ -205,9 +200,6 @@ func (m *Model) triggerQuit() tea.Cmd {
 	if m.cancelTurn != nil {
 		m.cancelTurn()
 		m.cancelTurn = nil
-	}
-	if m.runCancel != nil {
-		m.runCancel()
 	}
 	return tea.Quit
 }
@@ -436,11 +428,27 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.autoScroll = true
 		turnCtx, cancel := context.WithCancel(m.runCtx)
 		m.cancelTurn = cancel
+		resCh := make(chan askResultMsg, 1)
 		if m.askWG != nil {
 			m.askWG.Add(1)
 		}
+		ag := m.opts.Agent
+		wg := m.askWG
+		go func() {
+			if wg != nil {
+				defer wg.Done()
+			}
+			start := time.Now()
+			res, err := ag.Ask(turnCtx, txt)
+			resCh <- askResultMsg{
+				question: txt,
+				result:   res,
+				err:      err,
+				duration: time.Since(start),
+			}
+		}()
 		m.recalcLayout()
-		return m, tea.Batch(m.spinner.Tick, runAskCmd(m.opts.Agent, turnCtx, txt, m.askWG))
+		return m, tea.Batch(m.spinner.Tick, waitForAskResultCmd(m.runCtx, resCh))
 	}
 
 	var cmd tea.Cmd

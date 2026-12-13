@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,6 +243,7 @@ func TestExportSlashAndCtrlE(t *testing.T) {
 func TestCancelInFlightTurnCtrlC(t *testing.T) {
 	ag := &fakeAgent{block: true}
 	m := NewModel(context.Background(), testOptions(ag, newTestRecorder()))
+	defer m.Shutdown()
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
 	m.composer.SetValue("Hang forever")
@@ -344,13 +346,12 @@ func TestCtrlDDuringActiveTurnAndOverlays(t *testing.T) {
 	if _, ok := quitCmd().(tea.QuitMsg); !ok {
 		t.Fatal("expected tea.QuitMsg on Ctrl+D during active turn")
 	}
-	m.Shutdown()
-
 	msg := <-resCh
 	resMsg, ok := msg.(askResultMsg)
 	if !ok || !errors.Is(resMsg.err, context.Canceled) {
 		t.Fatalf("expected cancelled askResultMsg after Ctrl+D shutdown, got %#v", msg)
 	}
+	m.Shutdown()
 
 	m2 := NewModel(context.Background(), testOptions(&fakeAgent{}, newTestRecorder()))
 	m2.Update(tea.KeyMsg{Type: tea.KeyTab})
@@ -470,4 +471,91 @@ func TestHelpOverlayAndPromptHistory(t *testing.T) {
 	if got := m.composer.Value(); got != "" {
 		t.Fatalf("Down #2 composer = %q, want empty", got)
 	}
+}
+
+func startHeadlessProgram(t *testing.T, ctx context.Context, m *Model) (*tea.Program, <-chan error) {
+	t.Helper()
+	p := tea.NewProgram(
+		m,
+		tea.WithInput(nil),
+		tea.WithOutput(io.Discard),
+		tea.WithoutRenderer(),
+		tea.WithoutSignalHandler(),
+		tea.WithContext(ctx),
+	)
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		done <- err
+	}()
+	return p, done
+}
+
+func waitProgramAndShutdown(t *testing.T, done <-chan error, m *Model) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("p.Run() returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for p.Run() to exit")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		m.Shutdown()
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for m.Shutdown() (possible askWG deadlock)")
+	}
+}
+
+func TestHeadlessProgramCleanQuit(t *testing.T) {
+	t.Run("idle Ctrl+D", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		m := NewModel(ctx, testOptions(&fakeAgent{}, newTestRecorder()))
+		p, done := startHeadlessProgram(t, ctx, m)
+
+		p.Send(tea.KeyMsg{Type: tea.KeyCtrlD})
+		waitProgramAndShutdown(t, done, m)
+	})
+
+	t.Run("idle /quit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		m := NewModel(ctx, testOptions(&fakeAgent{}, newTestRecorder()))
+		p, done := startHeadlessProgram(t, ctx, m)
+
+		p.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/quit")})
+		p.Send(tea.KeyMsg{Type: tea.KeyEnter})
+		waitProgramAndShutdown(t, done, m)
+	})
+
+	t.Run("active Ask Ctrl+D", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ag := &blockingNotifyAgent{started: make(chan struct{})}
+		m := NewModel(ctx, testOptions(ag, newTestRecorder()))
+		p, done := startHeadlessProgram(t, ctx, m)
+
+		p.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("long query")})
+		p.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+		select {
+		case <-ag.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for active Ask to start")
+		}
+
+		p.Send(tea.KeyMsg{Type: tea.KeyCtrlD})
+		waitProgramAndShutdown(t, done, m)
+	})
 }
