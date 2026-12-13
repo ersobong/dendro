@@ -139,7 +139,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── CONTRIBUTING.md
 ```
 
-> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), and Track 004 (Offline Windows Event Log (`.evtx`) Support) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), and Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene) are complete.
 
 ### Build, Format, Vet, Test
 
@@ -163,4 +163,4 @@ $ ./bin/dendro ask testdata/mixed "Which trace_id experienced an upstream error 
 $ ./bin/dendro chat testdata/mixed
 ```
 
-For contribution guidelines, see the [CONTRIBUTING.md](CONTRIBUTING.md) file.  The project is licensed under the MIT license – see the [LICENSE](LICENSE) file.
+For contribution guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security vulnerability privately, see [SECURITY.md](SECURITY.md). The project is licensed under the MIT license – see the [LICENSE](LICENSE) file.
