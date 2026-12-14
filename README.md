@@ -2,7 +2,7 @@
 
 **Dendro (`dendro`)** is a lightweight, local-first CLI for **consultants, IT engineers, and security analysts** who need to drop onto a set of unfamiliar log files and start asking questions right away—without writing custom parsers, normalizing timestamps, setting up a SIEM/pipeline, or manually slicing files with `grep`, `awk`, and `jq`.
 
-Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`, and native offline Windows Event Log `.evtx` files on both Linux and Windows), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed Go binary with **zero external runtime dependencies** and supports fully offline deterministic inspection via `--no-llm`.
+Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`, and native offline Windows Event Log `.evtx` files on both Linux and Windows), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed `CGO_ENABLED=0` static Go binary with **zero external runtime dependencies** (using pure-Go MIT Bubble Tea packages for the interactive TUI) and supports fully offline deterministic inspection via `--no-llm`.
 
 *Named after **dendrochronology**—the science of reading rings in timber to reconstruct timelines of events.*
 
@@ -30,6 +30,10 @@ Point `dendro` at a single log file or a directory of mixed logs and it automati
 
   Includes rolling tool-output compaction, atomic oldest-turn eviction, empty-response / `finish_reason: "length"` auto-compact retry with snapshot rollback, and resilient fallback tool-call parsing (`<tool_call>`, `[TOOL_CALLS]`, fenced/raw JSON, object/double-encoded arguments) for 3B–8B models.  Answers include `[file:line]` citations.
 
+- **Modern Full‑Screen Chat TUI & Inspector Overlay** – `dendro chat <path>` launches a 3-zone Bubble Tea terminal UI (pinned status bar, scrollable transcript viewport with Markdown rendering & `[file:line]` citation highlighting, multi-line composer & keybind footer) featuring a live spinner and real-time tool-call activity, `Ctrl+T` collapsible tool traces, a toggleable tabbed Inspector overlay (`Tab` / `F2` → Overview, Files, Schema), and automatic `--plain` / non-TTY REPL fallback.
+
+- **Markdown Transcript Export** – Save investigations via `/export [--clean] [path]` or `Ctrl+E` as self-contained Markdown reports with session metadata, Q&A turns, and collapsible `<details>` tool-call traces by default (`--clean` omits tool traces).
+
 ## CLI Commands
 
 ```bash
@@ -37,14 +41,29 @@ Point `dendro` at a single log file or a directory of mixed logs and it automati
 $ dendro inspect <path> [--no-llm] [--json]
 
 # Ask a question – uses LLM by default (auto-detects context window or pass --context-window)
-$ dendro ask <path> "<question>" [--context-window 8192]
+$ dendro ask <path> "<question>" [--context-window 8192] [--json]
 
-# Interactive chat – REPL with commands
-$ dendro chat <path> [--context-window 8192]
-# REPL commands: /overview, /files, /schema, /model, /reset, /help, /quit, /version
+# Interactive chat – full-screen Bubble Tea TUI (auto-falls back to --plain on non-TTY)
+$ dendro chat <path> [--context-window 8192] [--plain]
+# Slash commands: /overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /clear (TUI), /help, /quit (/exit)
 ```
 
-All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/cli`, and `testdata/`) are complete.  The `--no-llm` flag makes inspection fully offline.
+All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/transcript`, `internal/tui`, `internal/cli`, and `testdata/`) are complete. The `--no-llm` flag makes inspection fully offline, and `--plain` forces the classic line-based REPL.
+
+### Chat TUI Keybindings
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` | Submit prompt or slash command |
+| `Alt+Enter` / `Shift+Enter` | Insert newline in multi-line composer |
+| `↑` / `↓` | Cycle prompt history (at top/bottom line of composer) |
+| `PgUp` / `PgDn` / `Home` / `End` / Mouse | Scroll transcript viewport |
+| `Tab` / `F2` | Toggle tabbed Inspector overlay (`Overview`, `Files`, `Schema`; switch tabs with `1`–`3` or `←`/`→`) |
+| `Ctrl+T` | Expand / collapse tool-call traces in transcript |
+| `Ctrl+E` | Export session transcript to Markdown (supports `--clean` and optional path) |
+| `Ctrl+C` | Cancel active turn without exiting (or clear composer when idle) |
+| `Ctrl+D` | Exit chat session |
+| `?` | Toggle help overlay (when composer is empty) |
 
 ```bash
 # Check version and build metadata
@@ -108,7 +127,7 @@ Dendro resolves configuration in the following order (highest precedence last):
    }
    ```
 3. **Environment variables** – `DENDRO_BASE_URL` / `OPENAI_BASE_URL`, `DENDRO_MODEL` / `OPENAI_MODEL`, `DENDRO_API_KEY` / `OPENAI_API_KEY`, `DENDRO_TIMEOUT_SECONDS`, `DENDRO_MAX_TURNS`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`.
-4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--context-window`, `--no-llm`, `--json`.
+4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--context-window`, `--no-llm`, `--json`, `--plain`.
 
 ## Prebuilt Releases & Version Verification
 
@@ -131,15 +150,18 @@ Dendro resolves configuration in the following order (highest precedence last):
 ├── internal/schema/     # Schema inference & batched LLM enrichment
 ├── internal/llm/        # LLM client & context-window auto-detection
 ├── internal/agent/      # Investigation agent, compaction & tool parser
-├── internal/cli/        # CLI helpers
+├── internal/transcript/ # Session recorder & Markdown transcript exporter
+├── internal/tui/        # Bubble Tea 3-zone chat TUI, Markdown renderer & Inspector overlay
+├── internal/cli/        # CLI subcommands, TTY detection & --plain REPL fallback
 ├── testdata/            # Sample logs for tests
 ├── LICENSE
 ├── go.mod
 ├── README.md
-└── CONTRIBUTING.md
+├── CONTRIBUTING.md
+└── SECURITY.md
 ```
 
-> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), and Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), and Track 006 (Modern Chat TUI & Markdown Transcript Export) are complete.
 
 ### Build, Format, Vet, Test
 

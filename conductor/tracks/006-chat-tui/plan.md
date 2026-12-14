@@ -24,7 +24,7 @@ This plan breaks Track 006 (Modern Chat TUI & Markdown Transcript Export) into 3
 ---
 
 ## Checkpoint 3: Cross-Platform Polish, Verification & Documentation (`README.md`, `conductor/*`)
-- [ ] Run full cross-platform verification (`gofmt -s`, `go vet ./...`, `go test -race -count=1 ./...`, `CGO_ENABLED=0` `linux/amd64` & `windows/amd64` cross-builds) and smoke-test `./bin/dendro chat testdata/mixed --plain` + `/export`.
-- [ ] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document the modern `dendro chat` TUI, keybindings, Inspector overlay, `--plain` fallback, `/export` Markdown transcript workflow, and the curated pure-Go Bubble Tea dependency policy.
-- [ ] Check off all Track 006 items in `plan.md` and mark `006-chat-tui` completed (`[x]`) in `conductor/tracks.md`.
-- [ ] **Verification**: `git diff --check main...HEAD && test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -count=1 ./...`
+- [x] Run full cross-platform verification (`gofmt -s`, `go vet ./...`, `go test -race -count=1 ./...`, `CGO_ENABLED=0` `linux/amd64` & `windows/amd64` cross-builds) and smoke-test `./bin/dendro chat testdata/mixed --plain` + `/export`.
+- [x] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document the modern `dendro chat` TUI, keybindings, Inspector overlay, `--plain` fallback, `/export` Markdown transcript workflow, and the curated pure-Go Bubble Tea dependency policy.
+- [x] Check off all Track 006 items in `plan.md` and mark `006-chat-tui` completed (`[x]`) in `conductor/tracks.md`.
+- [x] **Verification**: `git diff --check main...HEAD && test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -count=1 ./...`
