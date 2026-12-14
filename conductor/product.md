@@ -64,12 +64,19 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
 - **Grounded Answers with Citations**:
   - Every factual claim or event referenced in an answer must cite the source file path and line number(s) (e.g., `[auth.log:1420]`, `[api.jsonl:88-92]`).
 
-### 3.5 CLI & Interactive REPL Experience
+### 3.5 CLI & Interactive Chat Experience
 - **One-Shot CLI Commands**:
-  - `dendro inspect <path>`: Output the discovered schema, timestamp format, time range, severity breakdown, and LLM-inferred field descriptions (supports human-readable table/Markdown and `--json`).
-  - `dendro ask <path> "<question>"`: Run a one-shot natural-language query against the file or directory and print the grounded answer with citations.
-- **Interactive REPL / Chat Session**:
-  - `dendro chat <path>`: Launch an interactive terminal session where the file/directory is indexed/profiled once on startup, allowing multi-turn follow-up questions, slash commands (`/overview`, `/files`, `/schema`, `/model`, `/reset`, `/help`, `/quit`), and conversational investigation.
+  - `dendro inspect <path>`: Output the discovered schema, timestamp format, time range, severity breakdown, and LLM-inferred field descriptions (supports human-readable table/Markdown and `--json`, plus `--no-llm` for deterministic offline inspection).
+  - `dendro ask <path> "<question>"`: Run a one-shot natural-language query against the file or directory and print the grounded answer with citations (supports `--json`).
+- **Interactive Chat TUI (`dendro chat <path>`)**:
+  - Automatically launches a full-screen 3-zone Bubble Tea TUI (`internal/tui`) on interactive TTYs:
+    - **Pinned status bar**: Target path, file/line counts, detected formats, active model, context window, and turn count.
+    - **Scrollable transcript viewport**: Markdown rendering with `[file:line]` citation highlighting, live spinner + streaming `AgentEvent` activity during turns, and `Ctrl+T` collapsible tool-call trace cards.
+    - **Multi-line composer & keybind footer**: Supports `Enter` submit, `Alt+Enter`/`Shift+Enter` newline, `↑`/`↓` prompt history, `Ctrl+C` turn cancellation without exiting, `Ctrl+D` quit, and `?` help overlay.
+  - **Toggleable Tabbed Inspector Overlay (`Tab` / `F2`)**: Inspect **Overview**, **Files**, and **Schema** tabs mid-session without losing transcript scroll position.
+  - **Non-TTY & `--plain` Fallback**: Automatically falls back to a line-based REPL when stdin/stdout is not a TTY or when `--plain` is passed (`dendro chat <path> --plain`) for piped/scripted workflows.
+  - **Slash Commands**: `/overview`, `/files`, `/schema`, `/model`, `/version`, `/export [--clean] [path]`, `/reset`, `/clear`, `/help`, `/quit` (`/exit`).
+  - **Markdown Transcript Export (`Ctrl+E` or `/export [--clean] [path]`)**: Powered by `internal/transcript`, writes a self-contained Markdown report containing session metadata, Q&A turns, and collapsible `<details>` tool-call traces by default (`--clean` omits tool traces).
 
 ### 3.6 OpenAI-Compatible Provider Configuration
 - **Default Configuration**:

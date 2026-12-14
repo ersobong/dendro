@@ -6,7 +6,8 @@
 - **License**: MIT (`LICENSE`)
 - **Design Philosophy**:
   - Fast, single-binary distribution with **zero external runtime server dependencies** (apart from the configured OpenAI-compatible LLM endpoint).
-  - Prefer Go's standard library (`net/http`, `encoding/json`, `bufio`, `regexp`, `time`, `context`, `log/slog`, `os`, `path/filepath`) wherever clean and practical, using pure-Go packages so cross-compilation (`CGO_ENABLED=0`) remains effortless.
+  - Prefer Go's standard library (`net/http`, `encoding/json`, `bufio`, `regexp`, `time`, `context`, `log/slog`, `os`, `path/filepath`) for all core ingestion, parsing, `.evtx` decoding, indexing, and LLM HTTP communication.
+  - **Curated Pure-Go UI Dependency Policy**: For the interactive terminal UI, `dendro` uses a minimal, MIT-licensed, pure-Go Bubble Tea stack (`github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/bubbles`, `github.com/charmbracelet/lipgloss`, `github.com/charmbracelet/x/ansi`, `github.com/charmbracelet/x/term`), preserving effortless `CGO_ENABLED=0` static cross-compilation across Linux and Windows amd64 with zero CGo or external runtime dependencies.
 
 ---
 
@@ -14,21 +15,25 @@
 
 ```mermaid
 flowchart TD
-    CLI["CLI / Interactive REPL (cmd/dendro)"] --> Engine["Workspace & Ingestion Engine (internal/ingest)"]
+    CLI["CLI & --plain REPL (cmd/dendro, internal/cli)"] --> Engine["Workspace & Store Engine (internal/store)"]
+    CLI --> TUI["Interactive Chat TUI (internal/tui)"]
+    CLI --> Transcript["Transcript Recorder & Exporter (internal/transcript)"]
+    TUI --> Transcript
     CLI --> Agent["Tool-Calling LLM Agent (internal/agent)"]
-    
+    TUI --> Agent
+    Agent -. "AgentEvent hooks" .-> TUI
+
     Engine --> Detector["Format & Timestamp Detector (internal/parser)"]
     Detector --> JSONL["JSON / JSONL Parser"]
     Detector --> Syslog["Syslog (RFC 3164 / 5424) & Logfmt Parser"]
     Engine --> EVTX["Offline EVTX & BinXml Parser (internal/evtx)"]
-    
-    Engine --> Store["Hybrid Query & Index Engine (internal/store)"]
+
     Engine --> Profiler["Field & Schema Profiler (internal/schema)"]
-    
+
     Profiler --> LLMClient["OpenAI-Compatible Client (internal/llm)"]
     Agent --> LLMClient
-    Agent --> Tools["Deterministic Log Query Tools (internal/tools)"]
-    Tools --> Store
+    Agent --> Tools["Deterministic Log Query Tools (internal/agent/tools)"]
+    Tools --> Engine
     Tools --> Profiler
 ```
 
@@ -85,15 +90,25 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
   - **Empty-Response & Length Recovery**: Never appends blank assistant messages; triggers aggressive compaction + single retry on empty or `finish_reason: "length"` responses, with defensive snapshot rollback on failure.
   - **Resilient Tool-Call Parsing (`internal/agent/tool_parser.go`)**: Extracts `<tool_call>`, `[TOOL_CALLS]`, and standalone fenced/raw JSON tool calls emitted in `message.content` by 3B–8B models (such as IBM Granite 4.2 8B/3B) and normalizes object, double-encoded, and null arguments.
 
+### 2.5 Interactive Chat TUI, Agent Lifecycle Hooks & Transcript Export (`internal/tui`, `internal/agent`, `internal/transcript`)
+- **Agent Lifecycle Event Hooks (`internal/agent`)**:
+  - `AgentOptions.OnEvent` (`func(AgentEvent)`) emits ordered lifecycle events (`EventLLMStart`, `EventToolStart`, `EventToolEnd`, `EventComplete`, `EventError`) during `Agent.Ask`. When `OnEvent` is `nil`, behavior is completely unchanged, keeping `internal/agent` decoupled from Bubble Tea.
+- **Bubble Tea Chat TUI (`internal/tui`) & `--plain` / Non-TTY Fallback (`internal/cli`)**:
+  - `internal/cli` detects interactive TTY streams via `github.com/charmbracelet/x/term` and launches the full-screen Bubble Tea UI (`internal/tui`), automatically falling back to the line-based REPL when non-TTY or when `--plain` is specified.
+  - `internal/tui` (`model.go`, `render.go`, `styles.go`, `inspector.go`, `markdown.go`) implements a 3-zone layout (pinned status bar, scrollable transcript viewport with Markdown & `[file:line]` citation highlighting, multi-line composer & keybind footer), live spinner + `AgentEvent` activity, `Ctrl+T` collapsible tool-call traces, `Tab`/`F2` tabbed Inspector overlay (`Overview`, `Files`, `Schema`), `Ctrl+C` turn cancellation, `Ctrl+E` export prompt, and `?` help overlay, verified via headless `tui_test.go` tests.
+- **Markdown Transcript Recorder & Exporter (`internal/transcript`)**:
+  - Thread-safe `Recorder` (`SessionMeta`, `Turn`, `AddTurn`, `Turns`, `Reset`) captures conversation history for both TUI and `--plain` REPL sessions.
+  - `RenderMarkdown` and `WriteMarkdownFile` emit structured Markdown reports with session metadata, Q&A turns, and collapsible `<details>` tool-call traces using dynamic backtick fence escaping (`--clean` omits tool traces).
+
 ---
 
 ## 3. Project Directory Structure
 
 ```text
- dndro/
+ dendro/
  ├── cmd/
  │   └── dendro/
- │       └── main.go              # Entrypoint & CLI subcommand routing (inspect, ask, chat)
+ │       └── main.go              # Entrypoint & CLI subcommand routing (inspect, ask, chat, version)
  ├── conductor/
  │   ├── product.md               # Product vision & requirements
  │   ├── tech-stack.md            # Technical architecture & stack decisions
@@ -108,10 +123,14 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  │   ├── schema/                  # Deterministic field profiler & batched LLM semantic field inferrer
  │   ├── store/                   # Streaming log indexer, byte-offset reader & query/aggregation engine
  │   ├── llm/                     # OpenAI-compatible HTTP client & context-window auto-detection
- │   ├── agent/                   # Tool-calling investigation loop, compaction & fallback tool parser
- │   └── cli/                     # One-shot commands (inspect, ask) & interactive REPL (chat)
+ │   ├── agent/                   # Tool-calling investigation loop, compaction, fallback parser & AgentEvent hooks
+ │   ├── transcript/              # Thread-safe session recorder & Markdown transcript exporter
+ │   ├── tui/                     # Bubble Tea 3-zone chat TUI, Markdown renderer & tabbed Inspector overlay
+ │   └── cli/                     # One-shot commands (inspect, ask), TTY detection & chat (TUI / --plain REPL)
  ├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
+ ├── CONTRIBUTING.md              # Contribution guidelines
  ├── LICENSE                      # MIT License
+ ├── SECURITY.md                  # Security vulnerability reporting policy
  ├── go.mod
  └── README.md
 ```
