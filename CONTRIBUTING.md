@@ -69,6 +69,7 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
      - `windows/amd64`: builds the Windows binary.
 
 ### Maintainer On‑Demand Release Process (`.github/workflows/release.yml`)
+- **Pre-Release Checklist**: Bump `internal/cli/VERSION` on `main` before cutting a release so bare `go build` from `source.tar.gz` archives reflects the tagged release version.
 - Trigger: `workflow_dispatch` on the `main` branch.
 - Inputs:
   - `version` (required) – The new tag value, e.g. `v0.1.0`.
