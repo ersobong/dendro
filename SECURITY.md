@@ -6,8 +6,8 @@ Security fixes are provided for the latest release series of `dendro`:
 
 | Version | Supported |
 | :--- | :---: |
-| `v0.2.x` (latest release / pre-release) | Yes |
-| `< v0.2.0` | No |
+| `v0.3.x` (latest release / pre-release) | Yes |
+| `< v0.3.0` | No |
 
 Once `v1.0.0` is released, security fixes will target the latest minor release series.
 
@@ -53,11 +53,14 @@ To help reproduce and resolve the issue quickly, please include:
 
 ## Verifying Release Artifacts
 
-Each GitHub Release includes a `SHA256SUMS.txt` file covering the Linux binary, Windows binary, and tracked-only source archive. Verify downloads before running them:
+Each GitHub Release includes a `SHA256SUMS.txt` file covering the Linux, Windows, and macOS binaries, and tracked-only source archive. Verify downloads before running them:
 
 ```bash
 # Linux
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# macOS
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 ```
 
 ```powershell

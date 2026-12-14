@@ -67,6 +67,7 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
   4. **Cross‑Build Smoke Tests** – With `CGO_ENABLED=0` the workflow builds binaries for:
      - `linux/amd64`: runs `./dendro --version` and `./dendro --version --json` to confirm basic functionality.
      - `windows/amd64`: builds the Windows binary.
+     - `darwin/arm64` & `darwin/amd64`: builds the macOS Apple Silicon and Intel binaries.
 
 ### Maintainer On‑Demand Release Process (`.github/workflows/release.yml`)
 - **Pre-Release Checklist**: Bump `internal/cli/VERSION` on `main` before cutting a release so bare `go build` from `source.tar.gz` archives reflects the tagged release version.
@@ -83,13 +84,15 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
   2. `go vet ./...`
   3. `go test -race -count=1 ./...`
 - Build & Smoke Tests:
-  - Cross‑build binaries for `linux/amd64` and `windows/amd64`.
+  - Cross‑build binaries for `linux/amd64`, `windows/amd64`, `darwin/arm64`, and `darwin/amd64`.
   - Smoke-test the Linux binary with `--version` and `--version --json` to verify embedded build metadata.
 - Tagging:
   - Creates an annotated tag with the supplied `version` and pushes it to the repository.
 - Release Artifacts:
   - `dendro-<version>-linux-amd64`
   - `dendro-<version>-windows-amd64.exe`
+  - `dendro-<version>-darwin-arm64`
+  - `dendro-<version>-darwin-amd64`
   - `dendro-<version>-source.tar.gz`
   - `SHA256SUMS.txt` (checksum file for all artifacts)
 - Example CLI trigger:
