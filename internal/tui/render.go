@@ -10,8 +10,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"dendro/internal/agent"
-	"dendro/internal/transcript"
+	"github.com/ersobong/dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/transcript"
 )
 
 func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {

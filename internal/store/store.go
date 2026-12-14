@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 // CompactEntry holds minimal metadata for a log line.

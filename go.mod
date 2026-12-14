@@ -1,4 +1,4 @@
-module dendro
+module github.com/ersobong/dendro
 
 go 1.26
 

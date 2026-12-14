@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 type Event struct {

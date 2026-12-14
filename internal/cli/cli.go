@@ -14,13 +14,13 @@ import (
 
 	"github.com/charmbracelet/x/term"
 
-	"dendro/internal/agent"
-	"dendro/internal/config"
-	"dendro/internal/llm"
-	"dendro/internal/schema"
-	"dendro/internal/store"
-	"dendro/internal/transcript"
-	"dendro/internal/tui"
+	"github.com/ersobong/dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/config"
+	"github.com/ersobong/dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/schema"
+	"github.com/ersobong/dendro/internal/store"
+	"github.com/ersobong/dendro/internal/transcript"
+	"github.com/ersobong/dendro/internal/tui"
 )
 
 func writeVersion(stdout io.Writer, jsonOut bool) error {
@@ -360,7 +360,11 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 		return fmt.Errorf("failed to create agent: %w", err)
 	}
 
-	fmt.Fprintf(stdout, "Dendro chat session (%s, build %s, commit %s)\n", bi.Version, bi.Build, bi.Commit)
+	if bi.Branch != "" {
+		fmt.Fprintf(stdout, "Dendro chat session (%s, build %s, branch %s, commit %s)\n", bi.Version, bi.Build, bi.Branch, bi.Commit)
+	} else {
+		fmt.Fprintf(stdout, "Dendro chat session (%s, build %s, commit %s)\n", bi.Version, bi.Build, bi.Commit)
+	}
 	fmt.Fprintf(stdout, "  Files: %d, Lines: %d, Model: %s\n", ov.TotalFiles, ov.TotalLines, cfg.Model)
 	fmt.Fprintln(stdout, "  Type /help for commands")
 

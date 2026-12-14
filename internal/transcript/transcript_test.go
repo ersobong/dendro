@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/agent"
 )
 
 func TestDefaultFilenameAndNormalizeExportPath(t *testing.T) {

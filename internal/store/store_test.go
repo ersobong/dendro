@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"dendro/internal/evtxtest"
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/evtxtest"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 // Helper to write a simple text file with given lines.

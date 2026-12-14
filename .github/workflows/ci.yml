@@ -28,12 +28,13 @@ jobs:
         run: |
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           COMMIT="${GITHUB_SHA::7}"
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-            -ldflags="-s -w -X dendro/internal/cli.Version=ci -X dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X dendro/internal/cli.Commit=${COMMIT} -X dendro/internal/cli.BuildDate=${BUILD_DATE}" \
+            -ldflags="-s -w -X github.com/ersobong/dendro/internal/cli.Version=ci -X github.com/ersobong/dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X github.com/ersobong/dendro/internal/cli.Branch=${BRANCH} -X github.com/ersobong/dendro/internal/cli.Commit=${COMMIT} -X github.com/ersobong/dendro/internal/cli.BuildDate=${BUILD_DATE}" \
             -o /tmp/dendro-linux-amd64 ./cmd/dendro
           VERSION_OUT="$(/tmp/dendro-linux-amd64 --version)"
           echo "${VERSION_OUT}"
-          echo "${VERSION_OUT}" | grep -Fq "dendro ci (build ${GITHUB_RUN_NUMBER}, commit ${COMMIT}, built "
+          echo "${VERSION_OUT}" | grep -Fq "dendro ci (build ${GITHUB_RUN_NUMBER}, branch ${BRANCH}, commit ${COMMIT}, built "
           JSON_OUT="$(/tmp/dendro-linux-amd64 --version --json)"
           echo "${JSON_OUT}"
           python3 -c '
@@ -41,15 +42,17 @@ jobs:
           data = json.loads(sys.argv[1])
           assert data.get("version") == "ci", data
           assert data.get("build") == os.environ["GITHUB_RUN_NUMBER"], data
+          assert data.get("branch") == sys.argv[2], data
           assert data.get("commit") == os.environ["GITHUB_SHA"][:7], data
           assert data.get("build_date"), data
           assert data.get("go_version"), data
-          ' "${JSON_OUT}"
+          ' "${JSON_OUT}" "${BRANCH}"
           rm -f /tmp/dendro-linux-amd64
       - name: Cross-compile windows/amd64
         run: |
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           COMMIT="${GITHUB_SHA::7}"
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
-            -ldflags="-s -w -X dendro/internal/cli.Version=ci -X dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X dendro/internal/cli.Commit=${COMMIT} -X dendro/internal/cli.BuildDate=${BUILD_DATE}" \
+            -ldflags="-s -w -X github.com/ersobong/dendro/internal/cli.Version=ci -X github.com/ersobong/dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X github.com/ersobong/dendro/internal/cli.Branch=${BRANCH} -X github.com/ersobong/dendro/internal/cli.Commit=${COMMIT} -X github.com/ersobong/dendro/internal/cli.BuildDate=${BUILD_DATE}" \
             -o /dev/null ./cmd/dendro

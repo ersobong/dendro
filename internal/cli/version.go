@@ -1,15 +1,20 @@
 package cli
 
 import (
+	_ "embed"
 	"fmt"
 	"runtime"
 	"runtime/debug"
 	"strings"
 )
 
+//go:embed VERSION
+var embeddedVersion string
+
 var (
-	Version     = "0.1.0-dev"
+	Version     = ""
 	BuildNumber = "local"
+	Branch      = ""
 	Commit      = ""
 	BuildDate   = ""
 )
@@ -19,6 +24,7 @@ var readBuildInfo = debug.ReadBuildInfo
 type BuildMetadata struct {
 	Version   string `json:"version"`
 	Build     string `json:"build"`
+	Branch    string `json:"branch,omitempty"`
 	Commit    string `json:"commit"`
 	BuildDate string `json:"build_date"`
 	GoVersion string `json:"go_version"`
@@ -26,18 +32,21 @@ type BuildMetadata struct {
 
 func CurrentBuildInfo() BuildMetadata {
 	v := strings.TrimSpace(Version)
-	if v == "" {
-		v = "0.1.0-dev"
-	}
 	b := strings.TrimSpace(BuildNumber)
 	if b == "" {
 		b = "local"
 	}
+	br := strings.TrimSpace(Branch)
 	c := strings.TrimSpace(Commit)
 	d := strings.TrimSpace(BuildDate)
 	goVer := runtime.Version()
 
 	if info, ok := readBuildInfo(); ok && info != nil {
+		if v == "" {
+			if mv := strings.TrimSpace(info.Main.Version); mv != "" && mv != "(devel)" {
+				v = mv
+			}
+		}
 		if info.GoVersion != "" {
 			goVer = info.GoVersion
 		}
@@ -67,6 +76,12 @@ func CurrentBuildInfo() BuildMetadata {
 		}
 	}
 
+	if v == "" {
+		v = strings.TrimSpace(embeddedVersion)
+	}
+	if v == "" {
+		v = "unknown"
+	}
 	if c == "" {
 		c = "unknown"
 	}
@@ -77,6 +92,7 @@ func CurrentBuildInfo() BuildMetadata {
 	return BuildMetadata{
 		Version:   v,
 		Build:     b,
+		Branch:    br,
 		Commit:    c,
 		BuildDate: d,
 		GoVersion: goVer,
@@ -84,5 +100,8 @@ func CurrentBuildInfo() BuildMetadata {
 }
 
 func FormatVersion(meta BuildMetadata) string {
+	if meta.Branch != "" {
+		return fmt.Sprintf("dendro %s (build %s, branch %s, commit %s, built %s)", meta.Version, meta.Build, meta.Branch, meta.Commit, meta.BuildDate)
+	}
 	return fmt.Sprintf("dendro %s (build %s, commit %s, built %s)", meta.Version, meta.Build, meta.Commit, meta.BuildDate)
 }

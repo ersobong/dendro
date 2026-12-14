@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/llm"
 )
 
 func TestChatREPLNoTrailingNewlineEOF(t *testing.T) {

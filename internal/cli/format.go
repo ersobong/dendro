@@ -6,9 +6,9 @@ import (
 	"sort"
 	"time"
 
-	"dendro/internal/parser"
-	"dendro/internal/schema"
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/schema"
+	"github.com/ersobong/dendro/internal/store"
 )
 
 func formatTime(t time.Time) string {

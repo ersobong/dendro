@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"dendro/internal/config"
-	"dendro/internal/llm"
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/config"
+	"github.com/ersobong/dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/store"
 )
 
 type llmFieldGuess struct {

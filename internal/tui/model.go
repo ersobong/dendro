@@ -13,10 +13,10 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 
-	"dendro/internal/agent"
-	"dendro/internal/schema"
-	"dendro/internal/store"
-	"dendro/internal/transcript"
+	"github.com/ersobong/dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/schema"
+	"github.com/ersobong/dendro/internal/store"
+	"github.com/ersobong/dendro/internal/transcript"
 )
 
 // Agent is the conversation backend interface required by the TUI.

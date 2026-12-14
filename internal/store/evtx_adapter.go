@@ -8,8 +8,8 @@ import (
 	"os"
 	"time"
 
-	"dendro/internal/evtx"
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/evtx"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 // isEVTXFile reports whether a file begins with the 8-byte EVTX magic header.

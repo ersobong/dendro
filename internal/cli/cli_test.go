@@ -15,12 +15,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"dendro/internal/agent"
-	"dendro/internal/evtxtest"
-	"dendro/internal/llm"
-	"dendro/internal/parser"
-	"dendro/internal/schema"
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/evtxtest"
+	"github.com/ersobong/dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/schema"
+	"github.com/ersobong/dendro/internal/store"
 )
 
 // helper to run CLI and capture outputs
@@ -396,13 +396,14 @@ func TestAskContextWindow8192Propagation(t *testing.T) {
 }
 
 func TestVersionOutputInjected(t *testing.T) {
-	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	origVer, origBuild, origBranch, origCommit, origDate := Version, BuildNumber, Branch, Commit, BuildDate
 	t.Cleanup(func() {
-		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+		Version, BuildNumber, Branch, Commit, BuildDate = origVer, origBuild, origBranch, origCommit, origDate
 	})
 
 	Version = "v1.2.3"
 	BuildNumber = "42"
+	Branch = ""
 	Commit = "abc1234"
 	BuildDate = "2026-12-03T12:00:00Z"
 
@@ -419,16 +420,32 @@ func TestVersionOutputInjected(t *testing.T) {
 			t.Fatalf("%v output = %q, want %q", args, strings.TrimSpace(out), want)
 		}
 	}
+
+	Branch = "feat/test"
+	wantWithBranch := "dendro v1.2.3 (build 42, branch feat/test, commit abc1234, built 2026-12-03T12:00:00Z)"
+	for _, args := range [][]string{{"--version"}, {"version"}} {
+		out, errOut, err := runCLI(t, args, nil)
+		if err != nil {
+			t.Fatalf("%v with branch returned error: %v", args, err)
+		}
+		if errOut != "" {
+			t.Fatalf("%v with branch unexpected stderr: %s", args, errOut)
+		}
+		if strings.TrimSpace(out) != wantWithBranch {
+			t.Fatalf("%v with branch output = %q, want %q", args, strings.TrimSpace(out), wantWithBranch)
+		}
+	}
 }
 
 func TestVersionJSONOutput(t *testing.T) {
-	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	origVer, origBuild, origBranch, origCommit, origDate := Version, BuildNumber, Branch, Commit, BuildDate
 	t.Cleanup(func() {
-		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+		Version, BuildNumber, Branch, Commit, BuildDate = origVer, origBuild, origBranch, origCommit, origDate
 	})
 
 	Version = "v1.2.3"
 	BuildNumber = "99"
+	Branch = ""
 	Commit = "deadbee"
 	BuildDate = "2026-12-03T00:00:00Z"
 
@@ -453,32 +470,65 @@ func TestVersionJSONOutput(t *testing.T) {
 				t.Fatalf("%v JSON missing key %q: %s", args, k, out)
 			}
 		}
+		if _, ok := raw["branch"]; ok {
+			t.Fatalf("%v JSON should omit empty branch key: %s", args, out)
+		}
 		var meta BuildMetadata
 		if err := json.Unmarshal([]byte(out), &meta); err != nil {
 			t.Fatalf("%v unmarshal BuildMetadata: %v", args, err)
 		}
-		if meta.Version != "v1.2.3" || meta.Build != "99" || meta.Commit != "deadbee" || meta.BuildDate != "2026-12-03T00:00:00Z" || meta.GoVersion == "" {
+		if meta.Version != "v1.2.3" || meta.Build != "99" || meta.Branch != "" || meta.Commit != "deadbee" || meta.BuildDate != "2026-12-03T00:00:00Z" || meta.GoVersion == "" {
 			t.Fatalf("%v metadata mismatch: %+v", args, meta)
 		}
+	}
+
+	Branch = "main"
+	out, errOut, err := runCLI(t, []string{"--version", "--json"}, nil)
+	if err != nil {
+		t.Fatalf("--version --json with branch returned error: %v", err)
+	}
+	if errOut != "" {
+		t.Fatalf("--version --json with branch unexpected stderr: %s", errOut)
+	}
+	var rawWithBranch map[string]string
+	if err := json.Unmarshal([]byte(out), &rawWithBranch); err != nil {
+		t.Fatalf("invalid JSON with branch: %v\n%s", err, out)
+	}
+	if rawWithBranch["branch"] != "main" {
+		t.Fatalf("expected JSON branch=\"main\", got %q (%s)", rawWithBranch["branch"], out)
+	}
+	var metaWithBranch BuildMetadata
+	if err := json.Unmarshal([]byte(out), &metaWithBranch); err != nil {
+		t.Fatalf("unmarshal BuildMetadata with branch: %v", err)
+	}
+	if metaWithBranch.Branch != "main" {
+		t.Fatalf("expected BuildMetadata.Branch=\"main\", got %+v", metaWithBranch)
 	}
 }
 
 func TestCurrentBuildInfoFallbacks(t *testing.T) {
-	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	origVer, origBuild, origBranch, origCommit, origDate := Version, BuildNumber, Branch, Commit, BuildDate
 	origRead := readBuildInfo
 	t.Cleanup(func() {
-		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+		Version, BuildNumber, Branch, Commit, BuildDate = origVer, origBuild, origBranch, origCommit, origDate
 		readBuildInfo = origRead
 	})
 
-	// 1. Clean VCS revision + time
-	Version = "0.1.0-dev"
+	wantEmbedded := strings.TrimSpace(embeddedVersion)
+	if wantEmbedded != "v0.2.0-beta" {
+		t.Fatalf("embeddedVersion = %q, want %q", wantEmbedded, "v0.2.0-beta")
+	}
+
+	// 1. Clean VCS revision + time (no explicit Version, (devel) module version -> embedded fallback)
+	Version = ""
 	BuildNumber = "local"
+	Branch = ""
 	Commit = ""
 	BuildDate = ""
 	readBuildInfo = func() (*debug.BuildInfo, bool) {
 		return &debug.BuildInfo{
 			GoVersion: "go1.25.0",
+			Main:      debug.Module{Version: "(devel)"},
 			Settings: []debug.BuildSetting{
 				{Key: "vcs.revision", Value: "1234567890abcdef"},
 				{Key: "vcs.time", Value: "2026-12-03T01:02:03Z"},
@@ -487,7 +537,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		}, true
 	}
 	meta := CurrentBuildInfo()
-	if meta.Commit != "1234567" || meta.BuildDate != "2026-12-03T01:02:03Z" || meta.GoVersion != "go1.25.0" {
+	if meta.Version != wantEmbedded || meta.Commit != "1234567" || meta.BuildDate != "2026-12-03T01:02:03Z" || meta.GoVersion != "go1.25.0" || meta.Branch != "" {
 		t.Fatalf("clean VCS fallback mismatch: %+v", meta)
 	}
 
@@ -528,28 +578,51 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		t.Fatalf("explicit Commit with vcs.modified=true mismatch: got %q, want %q", meta.Commit, "deadbee")
 	}
 
-	// 3. No build info + blank Version/BuildNumber
+	// 3. No build info + blank Version/BuildNumber -> Layer 3 embedded VERSION fallback
 	Version = "   "
 	BuildNumber = ""
+	Branch = "  "
 	Commit = ""
 	BuildDate = ""
 	readBuildInfo = func() (*debug.BuildInfo, bool) {
 		return nil, false
 	}
 	meta = CurrentBuildInfo()
-	if meta.Version != "0.1.0-dev" || meta.Build != "local" || meta.Commit != "unknown" || meta.BuildDate != "unknown" {
+	if meta.Version != wantEmbedded || meta.Build != "local" || meta.Branch != "" || meta.Commit != "unknown" || meta.BuildDate != "unknown" {
 		t.Fatalf("missing BuildInfo fallback mismatch: %+v", meta)
+	}
+
+	// 4. Layer 2: Empty ldflags Version + stamped info.Main.Version (e.g. go install @v0.3.0)
+	Version = ""
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			GoVersion: "go1.26.0",
+			Main:      debug.Module{Version: "v0.3.0"},
+		}, true
+	}
+	meta = CurrentBuildInfo()
+	if meta.Version != "v0.3.0" {
+		t.Fatalf("Layer 2 info.Main.Version mismatch: got %q, want %q", meta.Version, "v0.3.0")
+	}
+
+	// 5. Layer 1: Explicit ldflags Version overrides info.Main.Version and embedded VERSION
+	Version = "v1.4.0-rc.1"
+	Branch = "  main  "
+	meta = CurrentBuildInfo()
+	if meta.Version != "v1.4.0-rc.1" || meta.Branch != "main" {
+		t.Fatalf("Layer 1 ldflags override mismatch: got %+v", meta)
 	}
 }
 
 func TestChatBannerAndSlashVersion(t *testing.T) {
-	origVer, origBuild, origCommit, origDate := Version, BuildNumber, Commit, BuildDate
+	origVer, origBuild, origBranch, origCommit, origDate := Version, BuildNumber, Branch, Commit, BuildDate
 	t.Cleanup(func() {
-		Version, BuildNumber, Commit, BuildDate = origVer, origBuild, origCommit, origDate
+		Version, BuildNumber, Branch, Commit, BuildDate = origVer, origBuild, origBranch, origCommit, origDate
 	})
 
 	Version = "v0.2.0"
 	BuildNumber = "77"
+	Branch = ""
 	Commit = "deadbee"
 	BuildDate = "2026-12-03T00:00:00Z"
 
@@ -574,6 +647,23 @@ func TestChatBannerAndSlashVersion(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("chat output missing %q:\n%s", want, out)
+		}
+	}
+
+	Branch = "feat/test"
+	outBranch, errOutBranch, err := runCLI(t, args, strings.NewReader("/version\n/quit\n"))
+	if err != nil {
+		t.Fatalf("chat with branch returned error: %v", err)
+	}
+	if errOutBranch != "" {
+		t.Fatalf("unexpected stderr with branch: %s", errOutBranch)
+	}
+	for _, want := range []string{
+		"Dendro chat session (v0.2.0, build 77, branch feat/test, commit deadbee)",
+		"dendro v0.2.0 (build 77, branch feat/test, commit deadbee, built 2026-12-03T00:00:00Z)",
+	} {
+		if !strings.Contains(outBranch, want) {
+			t.Fatalf("chat output with branch missing %q:\n%s", want, outBranch)
 		}
 	}
 }
