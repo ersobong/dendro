@@ -45,7 +45,7 @@ $ dendro ask <path> "<question>" [--context-window 8192] [--json]
 
 # Interactive chat – full-screen Bubble Tea TUI (auto-falls back to --plain on non-TTY)
 $ dendro chat <path> [--context-window 8192] [--plain]
-# Slash commands: /overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /clear, /help, /quit
+# Slash commands: /overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /clear (TUI), /help, /quit (/exit)
 ```
 
 All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/transcript`, `internal/tui`, `internal/cli`, and `testdata/`) are complete. The `--no-llm` flag makes inspection fully offline, and `--plain` forces the classic line-based REPL.

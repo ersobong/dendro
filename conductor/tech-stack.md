@@ -21,7 +21,7 @@ flowchart TD
     TUI --> Transcript
     CLI --> Agent["Tool-Calling LLM Agent (internal/agent)"]
     TUI --> Agent
-    Agent -. "AgentEvent hooks" .-> TUI
+    Agent -. AgentEvent hooks .-> TUI
 
     Engine --> Detector["Format & Timestamp Detector (internal/parser)"]
     Detector --> JSONL["JSON / JSONL Parser"]
@@ -32,7 +32,7 @@ flowchart TD
 
     Profiler --> LLMClient["OpenAI-Compatible Client (internal/llm)"]
     Agent --> LLMClient
-    Agent --> Tools["Deterministic Log Query Tools (internal/agent/tools)"]
+    Agent --> Tools["Deterministic Log Query Tools (internal/agent/tools.go)"]
     Tools --> Engine
     Tools --> Profiler
 ```
