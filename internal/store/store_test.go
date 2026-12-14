@@ -957,3 +957,53 @@ func TestMixedDir_AccessLogCSVAndCrossFileUTCCorrelation(t *testing.T) {
 		t.Errorf("expected events.csv record LineNum == 2, got %d", ctxRes.Records[3].LineNum)
 	}
 }
+
+func TestCSV_HeaderOnlyBOMAndBlankLines(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Header-only CSV (0 data rows, format preserved)
+	hdrOnlyPath := writeTextFile(t, dir, "empty_data.csv", []string{
+		"timestamp,level,service,message",
+	})
+	sHdr, err := Open(hdrOnlyPath)
+	if err != nil {
+		t.Fatalf("Open header-only CSV failed: %v", err)
+	}
+	defer sHdr.Close()
+	ovHdr := sHdr.Overview()
+	if ovHdr.TotalLines != 0 || len(ovHdr.Files) != 1 || ovHdr.Files[0].Format != parser.FormatCSV {
+		t.Fatalf("unexpected header-only CSV overview: %+v", ovHdr)
+	}
+
+	// 2. UTF-8 BOM-prefixed CSV with interleaved blank lines preserving physical 1-based LineNum
+	bomPath := filepath.Join(dir, "bom_blanks.csv")
+	bomContent := "\xef\xbb\xbftimestamp,level,service,message\n" +
+		"2026-12-14T10:00:00Z,info,api,first row\n" +
+		"\n" +
+		"2026-12-14T10:00:05Z,error,api,after blank line\n"
+	if err := os.WriteFile(bomPath, []byte(bomContent), 0o644); err != nil {
+		t.Fatalf("write bom_blanks.csv: %v", err)
+	}
+	sBOM, err := Open(bomPath)
+	if err != nil {
+		t.Fatalf("Open bom_blanks.csv failed: %v", err)
+	}
+	defer sBOM.Close()
+
+	ovBOM := sBOM.Overview()
+	if ovBOM.TotalLines != 2 || ovBOM.FormatCounts[parser.FormatCSV] != 1 {
+		t.Fatalf("unexpected BOM/blanks CSV overview: %+v", ovBOM)
+	}
+	entries := sBOM.Entries()
+	if len(entries) != 2 || entries[0].LineNum != 2 || entries[1].LineNum != 4 {
+		t.Fatalf("expected physical LineNum [2, 4], got %+v", entries)
+	}
+	rec1, err := sBOM.ReadRecord(entries[0])
+	if err != nil || !rec1.Record.HasTimestamp || rec1.Record.Severity != parser.SeverityInfo || rec1.Record.Message != "first row" {
+		t.Fatalf("BOM header did not map timestamp cleanly on row 1: %+v, err=%v", rec1, err)
+	}
+	rec2, err := sBOM.ReadRecord(entries[1])
+	if err != nil || rec2.LineNum != 4 || rec2.Record.Severity != parser.SeverityError || rec2.Record.Message != "after blank line" {
+		t.Fatalf("row after blank line unexpected: %+v, err=%v", rec2, err)
+	}
+}

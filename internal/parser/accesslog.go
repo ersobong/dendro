@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -139,7 +140,7 @@ func ParseAccessLogLineWithDetector(line string, det *TimestampDetector) (Parsed
 		}
 		// Handle bare trailing Nginx $request_time float if no key=value pairs were present.
 		if len(kv) == 0 && !strings.ContainsAny(rem, " \t") {
-			if _, err := strconv.ParseFloat(rem, 64); err == nil {
+			if f, err := strconv.ParseFloat(rem, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				fields["request_time"] = rem
 			}
 		}

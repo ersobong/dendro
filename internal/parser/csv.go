@@ -167,8 +167,8 @@ func ParseCSVRowWithDetector(line string, headers []string, comma rune, format s
 		for i, cell := range cells {
 			if i < len(headers) {
 				lh := strings.ToLower(strings.TrimSpace(headers[i]))
-				// Avoid treating obvious integer ID/port/bytes columns as Unix epoch timestamps.
-				if lh == "pid" || lh == "process_id" || lh == "port" || lh == "bytes" || lh == "size" || lh == "status" || lh == "id" {
+				// Avoid treating obvious integer ID/metric/port/bytes columns as Unix epoch timestamps.
+				if isNonTimestampCSVHeader(lh) {
 					continue
 				}
 			}
@@ -320,6 +320,19 @@ func DetectDelimitedFormat(sampleLines []string, filename string) (format string
 		}
 	}
 	return "", 0, nil, false
+}
+
+func isNonTimestampCSVHeader(lh string) bool {
+	if strings.HasSuffix(lh, "_id") {
+		return true
+	}
+	switch lh {
+	case "id", "pid", "process_id", "port", "bytes", "size", "status",
+		"count", "duration", "duration_ms", "latency", "latency_ms":
+		return true
+	default:
+		return false
+	}
 }
 
 func readSingleCSVLine(line string, comma rune) ([]string, bool) {

@@ -123,6 +123,21 @@ func TestParseCSVRow_Table(t *testing.T) {
 			t.Errorf("Message = %q", rec.Message)
 		}
 	})
+
+	t.Run("10+-digit event_id and metric columns not misparsed as Unix epoch timestamp", func(t *testing.T) {
+		headers := []string{"event_id", "user_id", "duration_ms", "level", "message"}
+		line := "1700000001,9876543210,1234567890,info,completed job"
+		rec, ok := ParseCSVRow(line, headers, ',', FormatCSV)
+		if !ok {
+			t.Fatalf("ParseCSVRow failed")
+		}
+		if rec.HasTimestamp {
+			t.Errorf("expected HasTimestamp=false when only ID/metric 10-digit columns exist, got %v (%s)", rec.Timestamp, rec.RawTimestamp)
+		}
+		if rec.Fields["event_id"] != "1700000001" || rec.Fields["user_id"] != "9876543210" || rec.Fields["duration_ms"] != "1234567890" {
+			t.Errorf("unexpected dynamic fields: %+v", rec.Fields)
+		}
+	})
 }
 
 func TestDetectDelimitedFormat(t *testing.T) {
