@@ -631,3 +631,53 @@ func TestProfileStore_MixedDirectoryWithEVTX(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileStore_AccessLogAndCSVTSVMixed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "access.log"), []byte(
+		"192.0.2.10 - - [14/Dec/2026:10:00:00 +0000] \"GET /api/users HTTP/1.1\" 200 128 \"https://example.com/\" \"curl/8.5.0\"\n"+
+			"198.51.100.25 - - [14/Dec/2026:10:00:05 +0000] \"POST /api/login HTTP/1.1\" 401 512 \"https://example.com/login\" \"Mozilla/5.0\"\n",
+	), 0o644); err != nil {
+		t.Fatalf("write access.log: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "events.csv"), []byte(
+		"timestamp,level,service,message,region,latency_ms\n"+
+			"2026-12-14T10:00:01Z,info,api,started,us-east,12\n"+
+			"2026-12-14T10:00:02Z,error,billing,timeout,us-west,950\n",
+	), 0o644); err != nil {
+		t.Fatalf("write events.csv: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "audit.tsv"), []byte(
+		"event_time\tseverity\tcomponent\tactor\n"+
+			"2026-12-14T10:00:03Z\tWARN\tiam\talice\n",
+	), 0o644); err != nil {
+		t.Fatalf("write audit.tsv: %v", err)
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer st.Close()
+
+	report := ProfileStore(st)
+	if report.TotalLines != 5 || report.SampledLines != 5 {
+		t.Fatalf("unexpected counts: total=%d sampled=%d", report.TotalLines, report.SampledLines)
+	}
+	if report.Formats[parser.FormatAccessLog] != 1 || report.Formats[parser.FormatCSV] != 1 || report.Formats[parser.FormatTSV] != 1 {
+		t.Fatalf("unexpected Formats: %+v", report.Formats)
+	}
+
+	if fpStatus, ok := findField(report.DynamicFields, "status"); !ok || fpStatus.InferredType != "http_status" {
+		t.Errorf("expected dynamic field 'status' with http_status, got %+v (ok=%v)", fpStatus, ok)
+	}
+	if fpIP, ok := findField(report.DynamicFields, "remote_ip"); !ok || fpIP.InferredType != "ip_address" {
+		t.Errorf("expected dynamic field 'remote_ip' with ip_address, got %+v (ok=%v)", fpIP, ok)
+	}
+	if fpRegion, ok := findField(report.DynamicFields, "region"); !ok || fpRegion.InferredType == "" {
+		t.Errorf("expected dynamic field 'region' from CSV, got %+v (ok=%v)", fpRegion, ok)
+	}
+	if _, ok := findField(report.DynamicFields, "actor"); !ok {
+		t.Errorf("expected dynamic field 'actor' from TSV")
+	}
+}

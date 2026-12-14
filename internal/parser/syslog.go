@@ -203,13 +203,16 @@ func NewParser(refTime time.Time) *Parser {
 	return &Parser{det: NewTimestampDetector(refTime)}
 }
 
-// ParseLine parses a single log line, attempting JSONL first, then syslog or text.
+// ParseLine parses a single log line, attempting JSONL first, then access log, then syslog or text.
 func (p *Parser) ParseLine(line string) ParsedRecord {
 	trimmed := strings.TrimSpace(line)
 	if strings.HasPrefix(trimmed, "{") {
 		if pr, ok := ParseJSONL(trimmed, p.det); ok {
 			return pr
 		}
+	}
+	if pr, ok := ParseAccessLogLineWithDetector(trimmed, p.det); ok {
+		return pr
 	}
 	return ParseSyslogOrText(line, p.det)
 }
