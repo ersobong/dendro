@@ -57,10 +57,10 @@ Each GitHub Release includes a `SHA256SUMS.txt` file covering the Linux, Windows
 
 ```bash
 # Linux
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # macOS
-shasum -a 256 -c SHA256SUMS.txt
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 ```
 
 ```powershell
