@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"dendro/internal/config"
+	"github.com/ersobong/dendro/internal/config"
 )
 
 const (

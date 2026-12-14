@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"dendro/internal/config"
+	"github.com/ersobong/dendro/internal/config"
 )
 
 // helper to create a client with given baseURL and config

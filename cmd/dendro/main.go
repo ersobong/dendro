@@ -6,7 +6,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"dendro/internal/cli"
+	"github.com/ersobong/dendro/internal/cli"
 )
 
 func main() {

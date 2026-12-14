@@ -2,7 +2,7 @@
 
 ## 1. Language & Runtime
 - **Language**: Go (`go 1.26+`, standard module layout)
-- **Binary & Module Name**: `dendro` (module `dendro`)
+- **Binary & Module Name**: `dendro` (module `github.com/ersobong/dendro`; supports `go install github.com/ersobong/dendro/cmd/dendro@latest`)
 - **License**: MIT (`LICENSE`)
 - **Design Philosophy**:
   - Fast, single-binary distribution with **zero external runtime server dependencies** (apart from the configured OpenAI-compatible LLM endpoint).
@@ -126,10 +126,11 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  │   ├── agent/                   # Tool-calling investigation loop, compaction, fallback parser & AgentEvent hooks
  │   ├── transcript/              # Thread-safe session recorder & Markdown transcript exporter
  │   ├── tui/                     # Bubble Tea 3-zone chat TUI, Markdown renderer & tabbed Inspector overlay
- │   └── cli/                     # One-shot commands (inspect, ask), TTY detection & chat (TUI / --plain REPL)
+ │   └── cli/                     # One-shot commands (inspect, ask), 3-layer versioning (VERSION), TTY detection & chat (TUI / --plain REPL)
  ├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
  ├── CONTRIBUTING.md              # Contribution guidelines
  ├── LICENSE                      # MIT License
+ ├── Makefile                     # Local build/test/vet/fmt targets with git describe & branch ldflags
  ├── SECURITY.md                  # Security vulnerability reporting policy
  ├── go.mod
  └── README.md

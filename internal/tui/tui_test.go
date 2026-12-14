@@ -14,11 +14,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"dendro/internal/agent"
-	"dendro/internal/parser"
-	"dendro/internal/schema"
-	"dendro/internal/store"
-	"dendro/internal/transcript"
+	"github.com/ersobong/dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/schema"
+	"github.com/ersobong/dendro/internal/store"
+	"github.com/ersobong/dendro/internal/transcript"
 )
 
 // fakeAgent implements the Agent interface for tests.

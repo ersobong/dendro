@@ -131,8 +131,11 @@ Dendro resolves configuration in the following order (highest precedence last):
 
 ## Prebuilt Releases & Version Verification
 
-- **Downloading Prebuilt Binaries**: GitHub Releases provides static binaries for **Linux x64** (`dendro-<version>-linux-amd64`), **Windows 11 x64** (`dendro-<version>-windows-amd64.exe`), a tracked-only source snapshot (`dendro-<version>-source.tar.gz`), and `SHA256SUMS.txt` for checksum verification (`sha256sum -c SHA256SUMS.txt` on Linux; `Get-FileHash` in PowerShell on Windows).
-- **Checking Version & Build Metadata**: Run `dendro --version`, `dendro version --json` (prints `version`, `build`, `commit`, `build_date`, and `go_version`), or `/version` inside `dendro chat`.
+- **Downloading Prebuilt Binaries or Installing with Go**:
+  - **Prebuilt Releases**: GitHub Releases provides static binaries for **Linux x64** (`dendro-<version>-linux-amd64`), **Windows 11 x64** (`dendro-<version>-windows-amd64.exe`), a tracked-only source snapshot (`dendro-<version>-source.tar.gz`), and `SHA256SUMS.txt` for checksum verification (`sha256sum -c SHA256SUMS.txt` on Linux; `Get-FileHash` in PowerShell on Windows).
+  - **Go Install (once public)**: `go install github.com/ersobong/dendro/cmd/dendro@latest` automatically embeds the released module version via `debug.ReadBuildInfo()`.
+- **Checking Version & Build Metadata**: Run `dendro --version`, `dendro version --json` (prints `version`, `build`, optional `branch`, `commit`, `build_date`, and `go_version`), or `/version` inside `dendro chat`.
+- **Versioning Precedence**: `dendro` resolves its version in 3 layers: (1) explicit `-ldflags` (`make build` or CI/Release), (2) Go module version from `debug.ReadBuildInfo().Main.Version` (`go install ...@latest`), and (3) the embedded [`internal/cli/VERSION`](internal/cli/VERSION) file (bare `go build ./cmd/dendro`).
 - **Triggering an On-Demand Release (Maintainers)**: Trigger from the GitHub Actions UI (**Actions** → **Release** → **Run workflow** on `main` with `version` and optional `prerelease`), or via the GitHub CLI:
   ```bash
   gh workflow run release.yml --ref main -f version=v0.1.0
@@ -152,30 +155,34 @@ Dendro resolves configuration in the following order (highest precedence last):
 ├── internal/agent/      # Investigation agent, compaction & tool parser
 ├── internal/transcript/ # Session recorder & Markdown transcript exporter
 ├── internal/tui/        # Bubble Tea 3-zone chat TUI, Markdown renderer & Inspector overlay
-├── internal/cli/        # CLI subcommands, TTY detection & --plain REPL fallback
+├── internal/cli/        # CLI subcommands, 3-layer versioning (VERSION), TTY detection & --plain REPL fallback
 ├── testdata/            # Sample logs for tests
 ├── LICENSE
+├── Makefile             # Local build/test/vet/fmt targets with git describe & branch ldflags
 ├── go.mod
 ├── README.md
 ├── CONTRIBUTING.md
 └── SECURITY.md
 ```
 
-> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), and Track 006 (Modern Chat TUI & Markdown Transcript Export) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), Track 006 (Modern Chat TUI & Markdown Transcript Export), and Track 007 (Standard Go Versioning, Branch Metadata & Public Module Path) are complete.
 
 ### Build, Format, Vet, Test
 
 ```bash
 # Format source files
-$ gofmt -s -w .
+$ make fmt   # or: gofmt -s -w .
 
 # Static analysis
-$ go vet ./...
+$ make vet   # or: go vet ./...
 
 # Run tests
-$ go test -v ./...
+$ make test  # or: go test -v ./...
 
-# Build the binary
+# Build the binary with git-describe version & branch metadata stamped via -ldflags
+$ make build
+
+# Or build directly with Go (uses embedded internal/cli/VERSION + VCS commit SHA)
 $ go build -o bin/dendro ./cmd/dendro
 
 # Quickstart examples against testdata/mixed

@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode"
 
-	"dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/agent"
 )
 
 // SessionMeta holds metadata for a chat session.

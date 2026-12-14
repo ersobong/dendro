@@ -13,11 +13,11 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"dendro/internal/config"
-	"dendro/internal/evtxtest"
-	"dendro/internal/llm"
-	"dendro/internal/parser"
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/config"
+	"github.com/ersobong/dendro/internal/evtxtest"
+	"github.com/ersobong/dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/store"
 )
 
 func findField(fields []FieldProfile, name string) (FieldProfile, bool) {

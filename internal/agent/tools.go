@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/llm"
 )
 
 // Guardrail constants bounding tool outputs for 64K-token LLM contexts.

@@ -1,7 +1,7 @@
 package schema
 
 import (
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/store"
 	"sort"
 )
 

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/llm"
 )
 
 func TestChatPlainFlagAndRejectOnOtherCommands(t *testing.T) {

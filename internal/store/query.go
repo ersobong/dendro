@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 // AggregateRequest defines parameters for aggregation.

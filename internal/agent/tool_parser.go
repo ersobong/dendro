@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/llm"
 )
 
 const markdownFence = "```"

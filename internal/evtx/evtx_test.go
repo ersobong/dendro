@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 // binxmlWriter and helper functions

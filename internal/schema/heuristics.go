@@ -5,8 +5,8 @@ import (
 	"sort"
 	"time"
 
-	"dendro/internal/parser"
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/store"
 )
 
 func truncateSample(s string, maxLen int) string {

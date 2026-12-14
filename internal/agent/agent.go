@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"dendro/internal/config"
-	"dendro/internal/llm"
-	"dendro/internal/schema"
-	"dendro/internal/store"
+	"github.com/ersobong/dendro/internal/config"
+	"github.com/ersobong/dendro/internal/llm"
+	"github.com/ersobong/dendro/internal/schema"
+	"github.com/ersobong/dendro/internal/store"
 )
 
 const systemPrompt = `You are Dendro, a local-first log analysis and timeline correlation investigator.

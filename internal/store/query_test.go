@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"dendro/internal/parser"
+	"github.com/ersobong/dendro/internal/parser"
 )
 
 func TestOverviewAndQuery(t *testing.T) {
