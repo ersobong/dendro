@@ -26,7 +26,11 @@ func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {
 	case "/overview":
 		m.entries = append(m.entries, transcriptEntry{System: formatOverview(m.opts.Overview, m.styles)})
 	case "/files":
-		m.entries = append(m.entries, transcriptEntry{System: formatFiles(m.opts.Overview, m.styles)})
+		w := m.viewport.Width - 2
+		if w < 20 {
+			w = max(1, m.viewport.Width)
+		}
+		m.entries = append(m.entries, transcriptEntry{System: formatFiles(m.opts.Overview, m.styles, w)})
 	case "/schema":
 		m.entries = append(m.entries, transcriptEntry{System: formatSchema(m.opts.Schema, m.styles)})
 	case "/model":
@@ -258,7 +262,29 @@ func (m *Model) renderHelpOverlay() string {
 		"",
 		m.styles.Muted.Render("Press Esc, ?, q, or Enter to close."),
 	}
-	return m.styles.OverlayBox.MaxWidth(max(1, m.width)).MaxHeight(max(1, m.height)).Render(strings.Join(lines, "\n"))
+	w := max(1, m.width)
+	h := max(1, m.height)
+	box := m.styles.OverlayBox
+	frameW, frameH := box.GetFrameSize()
+	if h < frameH+3 || w < frameW+6 {
+		box = box.Padding(0, 0)
+		frameW, frameH = box.GetFrameSize()
+	}
+	innerW := max(1, w-frameW)
+	innerH := max(1, h-frameH)
+	if len(lines) > innerH {
+		if innerH == 1 {
+			lines = lines[:1]
+		} else {
+			footer := lines[len(lines)-1]
+			lines = append(lines[:innerH-1], footer)
+		}
+	}
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, innerW, "")
+	}
+	rendered := box.Render(strings.Join(lines, "\n"))
+	return lipgloss.NewStyle().MaxWidth(w).MaxHeight(h).Render(rendered)
 }
 
 func formatAgentEvent(ev agent.AgentEvent) string {

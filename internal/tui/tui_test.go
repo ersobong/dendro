@@ -559,3 +559,140 @@ func TestHeadlessProgramCleanQuit(t *testing.T) {
 		waitProgramAndShutdown(t, done, m)
 	})
 }
+
+func TestRenderMarkdownEdgeCases(t *testing.T) {
+	st := DefaultStyles()
+	st.Bold = lipgloss.NewStyle().Transform(func(s string) string { return "<<" + s + ">>" })
+	st.InlineCode = lipgloss.NewStyle().Transform(func(s string) string { return "[CODE:" + s + "]" })
+	st.Citation = lipgloss.NewStyle().Transform(func(s string) string { return "[CITE:" + s + "]" })
+
+	inlineOut := RenderMarkdown("Use `**not_bold**` and `[app.log:1]` with **real_bold** and [gateway.log:8]", 80, st)
+	if !strings.Contains(inlineOut, "[CODE:**not_bold**]") {
+		t.Fatalf("expected inline code to preserve literal **not_bold**, got:\n%s", inlineOut)
+	}
+	if !strings.Contains(inlineOut, "[CODE:[app.log:1]]") {
+		t.Fatalf("expected inline code to preserve literal citation, got:\n%s", inlineOut)
+	}
+	if !strings.Contains(inlineOut, "<<real_bold>>") || !strings.Contains(inlineOut, "[CITE:[gateway.log:8]]") {
+		t.Fatalf("expected non-code bold and citation to be styled, got:\n%s", inlineOut)
+	}
+
+	const width = 30
+	md := strings.Join([]string{
+		"# Very Long Heading About Distributed Gateway Timeouts",
+		"",
+		"1. First numbered investigation step with extra details",
+		"",
+		"```go",
+		"fmt.Println(\"a fairly long log line with spaces that should wrap cleanly\")",
+		"token=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+		"```",
+	}, "\n")
+	wrappedOut := RenderMarkdown(md, width, DefaultStyles())
+	for _, line := range strings.Split(strings.TrimSuffix(wrappedOut, "\n"), "\n") {
+		if w := lipgloss.Width(line); w > width {
+			t.Fatalf("rendered markdown line width %d exceeds %d: %q", w, width, line)
+		}
+	}
+}
+
+func TestInspectorFilesTabResponsive80x24(t *testing.T) {
+	opts := testOptions(&fakeAgent{}, newTestRecorder())
+	opts.Overview.Files = []store.FileOverview{
+		{
+			RelPath:      "services/edge/production/very-long-gateway-service.log",
+			Format:       "syslog",
+			LineCount:    12345,
+			MinTimestamp: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC),
+			MaxTimestamp: time.Date(2026, 12, 13, 11, 30, 0, 0, time.UTC),
+			Warnings:     []string{"partial timestamp parse warning on line 42", "truncated trailing record"},
+		},
+	}
+
+	m := NewModel(context.Background(), opts)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+
+	v := m.View()
+	if gotW := lipgloss.Width(v); gotW > 80 {
+		t.Fatalf("80x24 Files tab view width=%d exceeds 80:\n%s", gotW, v)
+	}
+	if gotH := lipgloss.Height(v); gotH > 24 {
+		t.Fatalf("80x24 Files tab view height=%d exceeds 24:\n%s", gotH, v)
+	}
+	for _, line := range strings.Split(m.inspector.vp.View(), "\n") {
+		if w := lipgloss.Width(line); w > m.inspector.vp.Width {
+			t.Fatalf("Files tab viewport line width=%d exceeds vp.Width=%d: %q", w, m.inspector.vp.Width, line)
+		}
+	}
+
+	m.Update(tea.WindowSizeMsg{Width: 20, Height: 10})
+	vSmall := m.View()
+	if gotW := lipgloss.Width(vSmall); gotW > 20 {
+		t.Fatalf("20x10 Files tab view width=%d exceeds 20:\n%s", gotW, vSmall)
+	}
+	if gotH := lipgloss.Height(vSmall); gotH > 10 {
+		t.Fatalf("20x10 Files tab view height=%d exceeds 10:\n%s", gotH, vSmall)
+	}
+}
+
+func TestHelpOverlayShortTerminalsAndQuestionMarkComposer(t *testing.T) {
+	m := NewModel(context.Background(), testOptions(&fakeAgent{}, newTestRecorder()))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 14})
+
+	// Typing '?' with non-empty composer inserts '?' instead of opening help.
+	m.composer.SetValue("why error")
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if m.showHelp {
+		t.Fatal("expected '?' with non-empty composer not to open help overlay")
+	}
+	if got := m.composer.Value(); got != "why error?" {
+		t.Fatalf("composer = %q, want %q", got, "why error?")
+	}
+
+	// Typing '?' on empty composer opens help, clamped within 80x14.
+	m.composer.SetValue("")
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if !m.showHelp {
+		t.Fatal("expected '?' on empty composer to open help overlay")
+	}
+	v14 := m.View()
+	if gotH := lipgloss.Height(v14); gotH > 14 {
+		t.Fatalf("80x14 help overlay height=%d exceeds 14:\n%s", gotH, v14)
+	}
+	if gotW := lipgloss.Width(v14); gotW > 80 {
+		t.Fatalf("80x14 help overlay width=%d exceeds 80:\n%s", gotW, v14)
+	}
+	if !strings.Contains(v14, "Press Esc") {
+		t.Fatalf("expected 80x14 help overlay to retain close hint:\n%s", v14)
+	}
+
+	m.Update(tea.WindowSizeMsg{Width: 20, Height: 10})
+	v10 := m.View()
+	if gotH := lipgloss.Height(v10); gotH > 10 {
+		t.Fatalf("20x10 help overlay height=%d exceeds 10:\n%s", gotH, v10)
+	}
+	if gotW := lipgloss.Width(v10); gotW > 20 {
+		t.Fatalf("20x10 help overlay width=%d exceeds 20:\n%s", gotW, v10)
+	}
+}
+
+func TestAltEnterInsertsNewlineWithoutSubmitting(t *testing.T) {
+	m := NewModel(context.Background(), testOptions(&fakeAgent{}, newTestRecorder()))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.composer.SetValue("first line")
+	initialEntries := len(m.entries)
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+	if m.busy {
+		t.Fatal("expected Alt+Enter not to start a turn")
+	}
+	if len(m.entries) != initialEntries {
+		t.Fatalf("expected entries count to stay %d on Alt+Enter, got %d", initialEntries, len(m.entries))
+	}
+	if got := m.composer.Value(); got != "first line\n" {
+		t.Fatalf("composer = %q, want %q", got, "first line\n")
+	}
+	_ = cmd
+}

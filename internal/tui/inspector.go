@@ -75,7 +75,7 @@ func (i *Inspector) Refresh(ov store.OverviewReport, rep schema.SchemaReport, st
 	case TabOverview:
 		i.vp.SetContent(formatOverview(ov, st))
 	case TabFiles:
-		i.vp.SetContent(formatFiles(ov, st))
+		i.vp.SetContent(formatFiles(ov, st, i.vp.Width))
 	case TabSchema:
 		i.vp.SetContent(formatSchema(rep, st))
 	}
@@ -198,22 +198,83 @@ func formatOverview(ov store.OverviewReport, st Styles) string {
 	return sb.String()
 }
 
-func formatFiles(ov store.OverviewReport, st Styles) string {
+func formatFiles(ov store.OverviewReport, st Styles, width int) string {
+	if width <= 0 {
+		width = 80
+	}
 	var sb strings.Builder
-	sb.WriteString(st.Heading1.Render("Files"))
+	sb.WriteString(st.Heading1.Width(width).Render("Files"))
 	sb.WriteString("\n")
-	header := fmt.Sprintf("  %-30s %-10s %-10s %-20s %-20s %-10s", "Path", "Format", "Lines", "Min Time", "Max Time", "Warnings")
+	if width < 68 {
+		for _, f := range ov.Files {
+			line := fmt.Sprintf("  %s (%s, %d)", f.RelPath, f.Format, f.LineCount)
+			sb.WriteString(ansi.Truncate(line, width, "…") + "\n")
+			timeRange := fmt.Sprintf("    %s .. %s", formatCompactTime(f.MinTimestamp, 16), formatCompactTime(f.MaxTimestamp, 16))
+			sb.WriteString(ansi.Truncate(timeRange, width, "…") + "\n")
+			if len(f.Warnings) > 0 {
+				warnLine := fmt.Sprintf("    warn: %s", strings.Join(f.Warnings, "; "))
+				sb.WriteString(ansi.Truncate(warnLine, width, "…") + "\n")
+			}
+		}
+		return sb.String()
+	}
+
+	avail := width - 7 // 2-space indent + 5 single-space column separators
+	fmtW, linesW, timeW := 7, 7, 16
+	if avail >= 100 {
+		fmtW, linesW, timeW = 10, 10, 20
+	}
+	rem := avail - fmtW - linesW - 2*timeW
+	warnW := max(4, rem/3)
+	pathW := max(1, rem-warnW)
+
+	header := fmt.Sprintf("  %s %s %s %s %s %s",
+		padCell("Path", pathW),
+		padCell("Format", fmtW),
+		padCell("Lines", linesW),
+		padCell("Min Time", timeW),
+		padCell("Max Time", timeW),
+		ansi.Truncate("Warnings", warnW, "…"),
+	)
 	sb.WriteString(header + "\n")
-	sb.WriteString(strings.Repeat("-", len(header)) + "\n")
+	sb.WriteString(strings.Repeat("-", lipgloss.Width(header)) + "\n")
 	for _, f := range ov.Files {
 		warnCol := "-"
 		if len(f.Warnings) > 0 {
 			warnCol = strings.Join(f.Warnings, "; ")
 		}
-		sb.WriteString(fmt.Sprintf("  %-30s %-10s %-10d %-20s %-20s %s\n",
-			f.RelPath, f.Format, f.LineCount, formatTime(f.MinTimestamp), formatTime(f.MaxTimestamp), warnCol))
+		row := fmt.Sprintf("  %s %s %s %s %s %s",
+			padCell(f.RelPath, pathW),
+			padCell(f.Format, fmtW),
+			padCell(fmt.Sprintf("%d", f.LineCount), linesW),
+			padCell(formatCompactTime(f.MinTimestamp, timeW), timeW),
+			padCell(formatCompactTime(f.MaxTimestamp, timeW), timeW),
+			ansi.Truncate(warnCol, warnW, "…"),
+		)
+		sb.WriteString(row + "\n")
 	}
 	return sb.String()
+}
+
+func padCell(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	t := ansi.Truncate(s, w, "…")
+	if gap := w - lipgloss.Width(t); gap > 0 {
+		return t + strings.Repeat(" ", gap)
+	}
+	return t
+}
+
+func formatCompactTime(t time.Time, maxW int) string {
+	if t.IsZero() {
+		return "n/a"
+	}
+	if maxW >= 20 {
+		return t.Format(time.RFC3339)
+	}
+	return t.Format("2006-01-02 15:04")
 }
 
 func formatSchema(rep schema.SchemaReport, st Styles) string {

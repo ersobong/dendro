@@ -413,7 +413,7 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 				case "/quit", "/exit":
 					return nil
 				case "/version":
-					fmt.Fprintln(stdout, FormatVersion(CurrentBuildInfo()))
+					fmt.Fprintln(stdout, FormatVersion(bi))
 				default:
 					fmt.Fprintf(stderr, "unknown command: %s\n", trimmed)
 				}

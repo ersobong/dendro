@@ -9,9 +9,10 @@ import (
 
 // Precompiled regexes for performance and RE2 compatibility.
 var (
-	citationRe   = regexp.MustCompile(`\[[^\[\]\s]+:\d+(?:-\d+)?\]`)
-	boldRe       = regexp.MustCompile(`\*\*(.+?)\*\*`)
-	inlineCodeRe = regexp.MustCompile("`([^`]+?)`")
+	citationRe     = regexp.MustCompile(`\[[^\[\]\s]+:\d+(?:-\d+)?\]`)
+	boldRe         = regexp.MustCompile(`\*\*(.+?)\*\*`)
+	inlineCodeRe   = regexp.MustCompile("`([^`]+?)`")
+	numberedListRe = regexp.MustCompile(`^\d+\. `)
 )
 
 // RenderMarkdown renders a subset of Markdown to terminal output using the provided Styles.
@@ -38,13 +39,7 @@ func RenderMarkdown(md string, width int, st Styles) string {
 		// Handle fenced code blocks
 		if strings.HasPrefix(line, "```") {
 			if inCodeBlock {
-				// End of code block
-				if codeLang != "" {
-					out.WriteString(st.CodeBlockLang.Render(codeLang) + "\n")
-				}
-				for _, cl := range codeLines {
-					out.WriteString(st.CodeBlock.Render(cl) + "\n")
-				}
+				flushCodeBlock(&out, codeLang, codeLines, width, st)
 				codeLines = nil
 				codeLang = ""
 				inCodeBlock = false
@@ -63,40 +58,41 @@ func RenderMarkdown(md string, width int, st Styles) string {
 		// Headings
 		if strings.HasPrefix(line, "#### ") {
 			content := strings.TrimSpace(line[5:])
-			out.WriteString(st.Heading4().Render(content) + "\n")
+			out.WriteString(st.Heading4().Width(width).Render(content) + "\n")
 			continue
 		}
 		if strings.HasPrefix(line, "### ") {
 			content := strings.TrimSpace(line[4:])
-			out.WriteString(st.Heading3.Render(content) + "\n")
+			out.WriteString(st.Heading3.Width(width).Render(content) + "\n")
 			continue
 		}
 		if strings.HasPrefix(line, "## ") {
 			content := strings.TrimSpace(line[3:])
-			out.WriteString(st.Heading2.Render(content) + "\n")
+			out.WriteString(st.Heading2.Width(width).Render(content) + "\n")
 			continue
 		}
 		if strings.HasPrefix(line, "# ") {
 			content := strings.TrimSpace(line[2:])
-			out.WriteString(st.Heading1.Render(content) + "\n")
+			out.WriteString(st.Heading1.Width(width).Render(content) + "\n")
 			continue
 		}
 
 		// Lists
 		trimmed := strings.TrimSpace(line)
+		var listPrefix string
 		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "+ ") {
-			out.WriteString(st.ListBullet.Render("•") + " ")
+			listPrefix = st.ListBullet.Render("•") + " "
 			line = trimmed[2:]
-		} else if matched, _ := regexp.MatchString(`^\d+\. `, trimmed); matched {
+		} else if numberedListRe.MatchString(trimmed) {
 			dot := strings.Index(trimmed, ". ")
 			if dot >= 0 {
-				out.WriteString(st.ListBullet.Render(trimmed[:dot+1]) + " ")
+				listPrefix = st.ListBullet.Render(trimmed[:dot+1]) + " "
 				line = trimmed[dot+2:]
 			}
 		}
 
 		// Inline formatting
-		line = applyInlineFormatting(line, st)
+		line = listPrefix + applyInlineFormatting(line, st)
 
 		// Wrap line
 		wrapped := lipgloss.NewStyle().Width(width).Render(line)
@@ -104,34 +100,60 @@ func RenderMarkdown(md string, width int, st Styles) string {
 	}
 	// Flush any unclosed fenced code block at EOF
 	if inCodeBlock {
-		if codeLang != "" {
-			out.WriteString(st.CodeBlockLang.Render(codeLang) + "\n")
-		}
-		for _, cl := range codeLines {
-			out.WriteString(st.CodeBlock.Render(cl) + "\n")
-		}
+		flushCodeBlock(&out, codeLang, codeLines, width, st)
 	}
 
 	return out.String()
 }
 
-// applyInlineFormatting applies bold, inline code, and citations to a single line.
+func flushCodeBlock(out *strings.Builder, codeLang string, codeLines []string, width int, st Styles) {
+	if codeLang != "" {
+		out.WriteString(st.CodeBlockLang.Width(width).Render(codeLang) + "\n")
+	}
+	for _, cl := range codeLines {
+		out.WriteString(st.CodeBlock.Width(width).Render(cl) + "\n")
+	}
+}
+
+// applyInlineFormatting applies inline code, bold, and citations to a single line.
+// Inline code spans are isolated first so bold and citation patterns inside backticks
+// are rendered literally without injecting nested ANSI styling.
 func applyInlineFormatting(s string, st Styles) string {
+	codeSpans := inlineCodeRe.FindAllStringIndex(s, -1)
+	if len(codeSpans) == 0 {
+		return formatNonCodeSegment(s, st)
+	}
+
+	var sb strings.Builder
+	last := 0
+	for _, idx := range codeSpans {
+		start, end := idx[0], idx[1]
+		if start > last {
+			sb.WriteString(formatNonCodeSegment(s[last:start], st))
+		}
+		inner := s[start+1 : end-1]
+		sb.WriteString(st.InlineCode.Render(inner))
+		last = end
+	}
+	if last < len(s) {
+		sb.WriteString(formatNonCodeSegment(s[last:], st))
+	}
+	return sb.String()
+}
+
+func formatNonCodeSegment(s string, st Styles) string {
 	// Bold (**text**)
 	s = boldRe.ReplaceAllStringFunc(s, func(m string) string {
 		inner := m[2 : len(m)-2]
 		return st.Bold.Render(inner)
 	})
 
-	// Inline code (`code`)
-	s = inlineCodeRe.ReplaceAllStringFunc(s, func(m string) string {
-		inner := m[1 : len(m)-1]
-		return st.InlineCode.Render(inner)
-	})
-
 	// Citations [file:line] or [path/file.log:10-12]
 	// Manually handle matches to skip those followed by '('
 	indices := citationRe.FindAllStringIndex(s, -1)
+	if len(indices) == 0 {
+		return s
+	}
 	var sb strings.Builder
 	last := 0
 	for _, idx := range indices {
