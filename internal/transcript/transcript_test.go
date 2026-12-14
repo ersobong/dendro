@@ -208,3 +208,44 @@ func TestWriteMarkdownFile(t *testing.T) {
 		t.Fatalf("file content mismatch:\ngot:\n%s\nwant:\n%s", string(data), wantContent)
 	}
 }
+
+func TestParseExportArgs(t *testing.T) {
+	cases := []struct {
+		raw       string
+		wantPath  string
+		wantClean bool
+		wantErr   string
+	}{
+		{"", "", false, ""},
+		{"   ", "", false, ""},
+		{"--clean", "", true, ""},
+		{"report.md", "report.md", false, ""},
+		{"--clean report.md", "report.md", true, ""},
+		{"report.md --clean", "report.md", true, ""},
+		{`"my logs/out.md"`, "my logs/out.md", false, ""},
+		{`--clean 'my logs/out.md'`, "my logs/out.md", true, ""},
+		{`'my logs/out.md' --clean`, "my logs/out.md", true, ""},
+		{"my logs/unquoted out.md", "my logs/unquoted out.md", false, ""},
+		{"--clean my logs/unquoted out.md", "my logs/unquoted out.md", true, ""},
+		{"--unknown", "", false, "unknown export flag"},
+		{"-x out.md", "", false, "unknown export flag"},
+		{`"unclosed path.md`, "", false, "unclosed quote"},
+		{`"one.md" "two.md"`, "", false, "single path"},
+	}
+
+	for _, tc := range cases {
+		p, clean, err := ParseExportArgs(tc.raw)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ParseExportArgs(%q) err = %v, want substring %q", tc.raw, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseExportArgs(%q) unexpected err: %v", tc.raw, err)
+		}
+		if p != tc.wantPath || clean != tc.wantClean {
+			t.Fatalf("ParseExportArgs(%q) = (%q, %v), want (%q, %v)", tc.raw, p, clean, tc.wantPath, tc.wantClean)
+		}
+	}
+}

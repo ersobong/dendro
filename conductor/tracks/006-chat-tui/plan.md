@@ -15,11 +15,11 @@ This plan breaks Track 006 (Modern Chat TUI & Markdown Transcript Export) into 3
 ---
 
 ## Checkpoint 2: Bubble Tea TUI (`internal/tui`) & CLI Integration (`internal/cli`)
-- [ ] Add MIT-licensed pure-Go Bubble Tea dependencies (`github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/bubbles`, `github.com/charmbracelet/lipgloss`) to `go.mod` and verify `CGO_ENABLED=0` Linux/Windows x64 cross-compilation.
-- [ ] Create `internal/tui/` (`model.go`, `styles.go`, `inspector.go`, `markdown.go`, `tui_test.go`) implementing the 3-zone layout (pinned status bar, scrollable transcript viewport with Markdown & `[file:line]` highlighting, live tool-call spinner/cards, bottom multi-line composer & keybind bar), `Ctrl+T` collapsible tool traces, `Tab`/`F2` Inspector overlay (Overview/Files/Schema), `Ctrl+E` & `/export [--clean] [path]` Markdown export, `Ctrl+C` turn cancellation, and `?` help overlay.
-- [ ] Update `internal/cli/` (`cli.go`, `config` flag parsing) to add `--plain` for `dendro chat`, auto-detect TTY vs. non-TTY fallback, and add `/export [--clean] [path]` to both TUI and `--plain` REPL modes.
-- [ ] Add headless Bubble Tea unit tests in `internal/tui/tui_test.go` and CLI integration tests in `internal/cli/cli_test.go` (`--plain`, `/export`, `/export --clean`).
-- [ ] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -v -count=1 ./internal/tui/... ./internal/cli/... && CGO_ENABLED=0 go test -count=1 ./...`
+- [x] Add MIT-licensed pure-Go Bubble Tea dependencies (`github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/bubbles`, `github.com/charmbracelet/lipgloss`) to `go.mod` and verify `CGO_ENABLED=0` Linux/Windows x64 cross-compilation.
+- [x] Create `internal/tui/` (`model.go`, `styles.go`, `inspector.go`, `markdown.go`, `tui_test.go`) implementing the 3-zone layout (pinned status bar, scrollable transcript viewport with Markdown & `[file:line]` highlighting, live tool-call spinner/cards, bottom multi-line composer & keybind bar), `Ctrl+T` collapsible tool traces, `Tab`/`F2` Inspector overlay (Overview/Files/Schema), `Ctrl+E` & `/export [--clean] [path]` Markdown export, `Ctrl+C` turn cancellation, and `?` help overlay.
+- [x] Update `internal/cli/` (`cli.go`, `config` flag parsing) to add `--plain` for `dendro chat`, auto-detect TTY vs. non-TTY fallback, and add `/export [--clean] [path]` to both TUI and `--plain` REPL modes.
+- [x] Add headless Bubble Tea unit tests in `internal/tui/tui_test.go` and CLI integration tests in `internal/cli/cli_test.go` (`--plain`, `/export`, `/export --clean`).
+- [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -v -count=1 ./internal/tui/... ./internal/cli/... && CGO_ENABLED=0 go test -count=1 ./...`
 
 ---
 

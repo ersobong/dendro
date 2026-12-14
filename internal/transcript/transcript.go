@@ -2,11 +2,13 @@ package transcript
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"dendro/internal/agent"
 )
@@ -208,6 +210,88 @@ func (r *Recorder) WriteMarkdownFile(path string, opts ExportOptions) (string, e
 		return norm, err
 	}
 	return norm, nil
+}
+
+// ParseExportArgs parses `/export` or Ctrl+E arguments into an optional path and `--clean` flag.
+// Supports quoted paths (`"my logs/out.md"`, `'my logs/out.md'`) and unquoted paths containing spaces.
+func ParseExportArgs(raw string) (path string, clean bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false, nil
+	}
+
+	type token struct {
+		val    string
+		quoted bool
+	}
+	var tokens []token
+	var cur strings.Builder
+	inToken := false
+	inQuoted := false
+	var quoteChar rune
+
+	for _, r := range s {
+		if quoteChar != 0 {
+			if r == quoteChar {
+				quoteChar = 0
+				continue
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		if r == '"' || r == '\'' {
+			quoteChar = r
+			inToken = true
+			inQuoted = true
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if inToken {
+				tokens = append(tokens, token{val: cur.String(), quoted: inQuoted})
+				cur.Reset()
+				inToken = false
+				inQuoted = false
+			}
+			continue
+		}
+		cur.WriteRune(r)
+		inToken = true
+	}
+	if quoteChar != 0 {
+		return "", false, errors.New("unclosed quote in export path")
+	}
+	if inToken {
+		tokens = append(tokens, token{val: cur.String(), quoted: inQuoted})
+	}
+
+	var pathParts []token
+	for _, tok := range tokens {
+		if !tok.quoted && strings.HasPrefix(tok.val, "-") {
+			if tok.val == "--clean" {
+				clean = true
+				continue
+			}
+			return "", false, fmt.Errorf("unknown export flag %q (supported: --clean)", tok.val)
+		}
+		pathParts = append(pathParts, tok)
+	}
+
+	if len(pathParts) == 0 {
+		return "", clean, nil
+	}
+	if len(pathParts) == 1 {
+		return strings.TrimSpace(pathParts[0].val), clean, nil
+	}
+	for _, p := range pathParts {
+		if p.quoted {
+			return "", false, errors.New("export accepts a single path argument")
+		}
+	}
+	joined := make([]string, len(pathParts))
+	for i, p := range pathParts {
+		joined[i] = p.val
+	}
+	return strings.Join(joined, " "), clean, nil
 }
 
 // DefaultFilename returns a default filename based on the given time.
