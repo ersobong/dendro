@@ -56,3 +56,19 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
             -ldflags="-s -w -X github.com/ersobong/dendro/internal/cli.Version=ci -X github.com/ersobong/dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X github.com/ersobong/dendro/internal/cli.Branch=${BRANCH} -X github.com/ersobong/dendro/internal/cli.Commit=${COMMIT} -X github.com/ersobong/dendro/internal/cli.BuildDate=${BUILD_DATE}" \
             -o /dev/null ./cmd/dendro
+      - name: Cross-compile darwin/arm64
+        run: |
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          COMMIT="${GITHUB_SHA::7}"
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath \
+            -ldflags="-s -w -X github.com/ersobong/dendro/internal/cli.Version=ci -X github.com/ersobong/dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X github.com/ersobong/dendro/internal/cli.Branch=${BRANCH} -X github.com/ersobong/dendro/internal/cli.Commit=${COMMIT} -X github.com/ersobong/dendro/internal/cli.BuildDate=${BUILD_DATE}" \
+            -o /dev/null ./cmd/dendro
+      - name: Cross-compile darwin/amd64
+        run: |
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          COMMIT="${GITHUB_SHA::7}"
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath \
+            -ldflags="-s -w -X github.com/ersobong/dendro/internal/cli.Version=ci -X github.com/ersobong/dendro/internal/cli.BuildNumber=${GITHUB_RUN_NUMBER} -X github.com/ersobong/dendro/internal/cli.Branch=${BRANCH} -X github.com/ersobong/dendro/internal/cli.Commit=${COMMIT} -X github.com/ersobong/dendro/internal/cli.BuildDate=${BUILD_DATE}" \
+            -o /dev/null ./cmd/dendro

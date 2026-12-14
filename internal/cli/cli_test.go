@@ -515,8 +515,8 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 	})
 
 	wantEmbedded := strings.TrimSpace(embeddedVersion)
-	if wantEmbedded != "v0.2.0-beta" {
-		t.Fatalf("embeddedVersion = %q, want %q", wantEmbedded, "v0.2.0-beta")
+	if wantEmbedded != "v0.3.0-beta" {
+		t.Fatalf("embeddedVersion = %q, want %q", wantEmbedded, "v0.3.0-beta")
 	}
 
 	// 1. Clean VCS revision + time (no explicit Version, (devel) module version -> embedded fallback)
