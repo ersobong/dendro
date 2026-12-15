@@ -1525,6 +1525,8 @@ func TestGzip_ExtensionlessAndTarGz(t *testing.T) {
 func TestGzip_OpenErrorCleansUpEarlierTempFiles(t *testing.T) {
 	customTmp := t.TempDir()
 	t.Setenv("TMPDIR", customTmp)
+	t.Setenv("TMP", customTmp)
+	t.Setenv("TEMP", customTmp)
 
 	dir := t.TempDir()
 	gzPath := writeGzipFile(t, dir, "a.log.gz", []byte(
