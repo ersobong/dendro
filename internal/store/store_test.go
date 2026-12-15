@@ -771,3 +771,239 @@ func TestEVTX_InvalidByteOffsetRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestAccessLog_SingleFileQueryAndAggregate(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTextFile(t, dir, "access.log", []string{
+		`192.0.2.10 - alice [14/Dec/2026:10:00:00 +0000] "GET /health HTTP/1.1" 200 128`,
+		`198.51.100.25 - - [14/Dec/2026:05:00:05 -0500] "POST /api/login HTTP/1.1" 401 512 "https://example.com/login" "Mozilla/5.0"`,
+		`2001:db8::1 - - [14/Dec/2026:12:00:10 +0200] "GET /api/orders HTTP/1.1" 502 - "https://example.com/" "curl/8.5.0" request_time=0.450`,
+		`203.0.113.8 - - [14/Dec/2026:10:00:15 +0000] "POST /api/checkout HTTP/1.1" 502 256`,
+	})
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open access.log failed: %v", err)
+	}
+	defer s.Close()
+
+	ov := s.Overview()
+	if ov.TotalFiles != 1 || ov.TotalLines != 4 || ov.FormatCounts[parser.FormatAccessLog] != 1 {
+		t.Fatalf("unexpected overview: %+v", ov)
+	}
+
+	q502, err := s.Query(QueryFilter{FieldEquals: map[string]string{"status": "502"}})
+	if err != nil {
+		t.Fatalf("Query status=502 failed: %v", err)
+	}
+	if q502.TotalMatches != 2 || len(q502.Records) != 2 {
+		t.Fatalf("expected 2 matches for status=502, got %d", q502.TotalMatches)
+	}
+	if q502.Records[0].Record.Host != "2001:db8::1" || q502.Records[0].Record.Severity != parser.SeverityError {
+		t.Errorf("unexpected first 502 record: %+v", q502.Records[0].Record)
+	}
+
+	qWarn, err := s.Query(QueryFilter{Severities: []parser.Severity{parser.SeverityWarn}})
+	if err != nil {
+		t.Fatalf("Query WARN failed: %v", err)
+	}
+	if qWarn.TotalMatches != 1 || qWarn.Records[0].Record.Fields["path"] != "/api/login" {
+		t.Fatalf("unexpected WARN query result: %+v", qWarn)
+	}
+
+	aggStatus, err := s.Aggregate(AggregateRequest{GroupBy: "field:status"})
+	if err != nil {
+		t.Fatalf("Aggregate field:status failed: %v", err)
+	}
+	if aggStatus.TotalMatched != 4 || len(aggStatus.Buckets) != 3 {
+		t.Fatalf("unexpected status aggregation: %+v", aggStatus)
+	}
+	if aggStatus.Buckets[0].Key != "502" || aggStatus.Buckets[0].Count != 2 {
+		t.Errorf("expected top status bucket 502=2, got %+v", aggStatus.Buckets[0])
+	}
+
+	aggMethod, err := s.Aggregate(AggregateRequest{GroupBy: "field:method"})
+	if err != nil {
+		t.Fatalf("Aggregate field:method failed: %v", err)
+	}
+	if len(aggMethod.Buckets) != 2 || aggMethod.Buckets[0].Count != 2 {
+		t.Errorf("unexpected method aggregation: %+v", aggMethod)
+	}
+}
+
+func TestCSVAndTSV_LineNumbersQueryAggregateAndContext(t *testing.T) {
+	dir := t.TempDir()
+	csvPath := writeTextFile(t, dir, "events.csv", []string{
+		"timestamp,level,service,host,message,region,status_code",
+		`2026-12-14T10:00:00Z,info,api-gw,web-01,"Request succeeded, cached",us-east,200`,
+		`2026-12-14T10:00:05Z,warn,auth,web-02,"Slow token validation",us-west,200`,
+		`2026-12-14T10:00:10Z,error,billing,db-01,"Gateway timeout, retrying",us-east,504`,
+	})
+	tsvPath := writeTextFile(t, dir, "audit.tsv", []string{
+		"event_time\tseverity\tcomponent\tactor\taction",
+		"2026-12-14T10:00:02Z\tINFO\tiam\talice\tlogin",
+		"2026-12-14T10:00:08Z\tWARN\tiam\tbob\tmfa_retry",
+	})
+
+	sCSV, err := Open(csvPath)
+	if err != nil {
+		t.Fatalf("Open events.csv failed: %v", err)
+	}
+	defer sCSV.Close()
+
+	ovCSV := sCSV.Overview()
+	if ovCSV.TotalLines != 3 || ovCSV.FormatCounts[parser.FormatCSV] != 1 {
+		t.Fatalf("unexpected CSV overview: %+v", ovCSV)
+	}
+	entries := sCSV.Entries()
+	if len(entries) != 3 || entries[0].LineNum != 2 || entries[2].LineNum != 4 {
+		t.Fatalf("expected physical 1-based LineNum [2,3,4], got %+v", entries)
+	}
+	raw2, err := sCSV.ReadRawLine(entries[0])
+	if err != nil || !strings.Contains(raw2, "Request succeeded, cached") {
+		t.Fatalf("ReadRawLine line 2 = %q, err=%v", raw2, err)
+	}
+	rec2, err := sCSV.ReadRecord(entries[0])
+	if err != nil || rec2.LineNum != 2 || rec2.Record.Format != parser.FormatCSV || rec2.Record.Fields["region"] != "us-east" {
+		t.Fatalf("ReadRecord line 2 unexpected: %+v, err=%v", rec2, err)
+	}
+
+	qCSV, err := sCSV.Query(QueryFilter{FieldEquals: map[string]string{"region": "us-east"}, Severities: []parser.Severity{parser.SeverityError}})
+	if err != nil || qCSV.TotalMatches != 1 || qCSV.Records[0].LineNum != 4 {
+		t.Fatalf("CSV Query unexpected: %+v, err=%v", qCSV, err)
+	}
+
+	aggRegion, err := sCSV.Aggregate(AggregateRequest{GroupBy: "field:region"})
+	if err != nil || len(aggRegion.Buckets) != 2 || aggRegion.Buckets[0].Key != "us-east" || aggRegion.Buckets[0].Count != 2 {
+		t.Fatalf("CSV Aggregate field:region unexpected: %+v, err=%v", aggRegion, err)
+	}
+
+	ctxLine, err := sCSV.GetContext(ContextRequest{File: "events.csv", LineNum: 2, Before: 1, After: 1})
+	if err != nil || ctxLine.Target == nil || ctxLine.Target.LineNum != 2 || len(ctxLine.Records) != 2 {
+		t.Fatalf("CSV GetContext line mode unexpected: %+v, err=%v", ctxLine, err)
+	}
+
+	sTSV, err := Open(tsvPath)
+	if err != nil {
+		t.Fatalf("Open audit.tsv failed: %v", err)
+	}
+	defer sTSV.Close()
+	if ovTSV := sTSV.Overview(); ovTSV.TotalLines != 2 || ovTSV.FormatCounts[parser.FormatTSV] != 1 {
+		t.Fatalf("unexpected TSV overview: %+v", ovTSV)
+	}
+	if qTSV, err := sTSV.Query(QueryFilter{FieldEquals: map[string]string{"actor": "bob"}}); err != nil || qTSV.TotalMatches != 1 || qTSV.Records[0].LineNum != 3 {
+		t.Fatalf("TSV Query unexpected: %+v, err=%v", qTSV, err)
+	}
+}
+
+func TestMixedDir_AccessLogCSVAndCrossFileUTCCorrelation(t *testing.T) {
+	dir := t.TempDir()
+	writeTextFile(t, dir, "access.log", []string{
+		`198.51.100.10 - - [14/Dec/2026:05:00:02 -0500] "POST /api/pay HTTP/1.1" 502 0`,
+	})
+	writeTextFile(t, dir, "events.csv", []string{
+		"timestamp,level,service,message,tx_id",
+		"2026-12-14T10:00:04Z,error,billing,upstream timeout,tx-99",
+		"2026-12-14T10:05:00Z,info,billing,recovered,tx-100",
+	})
+	writeSyslogRFC5424File(t, dir, "auth.log", []string{
+		"<38>1 2026-12-14T10:00:01Z host01 sshd 2222 - - Accepted key for deploy from 192.0.2.5",
+	})
+	writeJSONLFile(t, dir, "app.jsonl", []map[string]interface{}{
+		{"timestamp": "2026-12-14T10:00:03Z", "level": "warn", "service": "gateway", "message": "retrying upstream"},
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open mixed dir failed: %v", err)
+	}
+	defer s.Close()
+
+	ov := s.Overview()
+	if ov.TotalFiles != 4 || ov.TotalLines != 5 {
+		t.Fatalf("unexpected overview counts: %+v", ov)
+	}
+	if ov.FormatCounts[parser.FormatAccessLog] != 1 || ov.FormatCounts[parser.FormatCSV] != 1 ||
+		ov.FormatCounts[parser.FormatSyslog5424] != 1 || ov.FormatCounts[parser.FormatJSONL] != 1 {
+		t.Fatalf("unexpected FormatCounts: %+v", ov.FormatCounts)
+	}
+
+	// Correlate around access.log line 1 (10:00:02Z) with +-5s window.
+	ctxRes, err := s.GetContext(ContextRequest{File: "access.log", LineNum: 1, Window: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("GetContext window failed: %v", err)
+	}
+	if ctxRes.Target == nil || ctxRes.Target.Record.Format != parser.FormatAccessLog {
+		t.Fatalf("unexpected target record: %+v", ctxRes.Target)
+	}
+	// Should include auth.log (10:00:01Z), access.log (10:00:02Z), app.jsonl (10:00:03Z), events.csv:2 (10:00:04Z),
+	// and exclude events.csv:3 (10:05:00Z).
+	if len(ctxRes.Records) != 4 {
+		t.Fatalf("expected 4 correlated records in window, got %d: %+v", len(ctxRes.Records), ctxRes.Records)
+	}
+	gotOrder := []string{
+		ctxRes.Records[0].RelPath,
+		ctxRes.Records[1].RelPath,
+		ctxRes.Records[2].RelPath,
+		ctxRes.Records[3].RelPath,
+	}
+	wantOrder := []string{"auth.log", "access.log", "app.jsonl", "events.csv"}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Errorf("correlated[%d] = %q, want %q (all=%v)", i, gotOrder[i], wantOrder[i], gotOrder)
+		}
+	}
+	if ctxRes.Records[3].LineNum != 2 {
+		t.Errorf("expected events.csv record LineNum == 2, got %d", ctxRes.Records[3].LineNum)
+	}
+}
+
+func TestCSV_HeaderOnlyBOMAndBlankLines(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Header-only CSV (0 data rows, format preserved)
+	hdrOnlyPath := writeTextFile(t, dir, "empty_data.csv", []string{
+		"timestamp,level,service,message",
+	})
+	sHdr, err := Open(hdrOnlyPath)
+	if err != nil {
+		t.Fatalf("Open header-only CSV failed: %v", err)
+	}
+	defer sHdr.Close()
+	ovHdr := sHdr.Overview()
+	if ovHdr.TotalLines != 0 || len(ovHdr.Files) != 1 || ovHdr.Files[0].Format != parser.FormatCSV {
+		t.Fatalf("unexpected header-only CSV overview: %+v", ovHdr)
+	}
+
+	// 2. UTF-8 BOM-prefixed CSV with interleaved blank lines preserving physical 1-based LineNum
+	bomPath := filepath.Join(dir, "bom_blanks.csv")
+	bomContent := "\xef\xbb\xbftimestamp,level,service,message\n" +
+		"2026-12-14T10:00:00Z,info,api,first row\n" +
+		"\n" +
+		"2026-12-14T10:00:05Z,error,api,after blank line\n"
+	if err := os.WriteFile(bomPath, []byte(bomContent), 0o644); err != nil {
+		t.Fatalf("write bom_blanks.csv: %v", err)
+	}
+	sBOM, err := Open(bomPath)
+	if err != nil {
+		t.Fatalf("Open bom_blanks.csv failed: %v", err)
+	}
+	defer sBOM.Close()
+
+	ovBOM := sBOM.Overview()
+	if ovBOM.TotalLines != 2 || ovBOM.FormatCounts[parser.FormatCSV] != 1 {
+		t.Fatalf("unexpected BOM/blanks CSV overview: %+v", ovBOM)
+	}
+	entries := sBOM.Entries()
+	if len(entries) != 2 || entries[0].LineNum != 2 || entries[1].LineNum != 4 {
+		t.Fatalf("expected physical LineNum [2, 4], got %+v", entries)
+	}
+	rec1, err := sBOM.ReadRecord(entries[0])
+	if err != nil || !rec1.Record.HasTimestamp || rec1.Record.Severity != parser.SeverityInfo || rec1.Record.Message != "first row" {
+		t.Fatalf("BOM header did not map timestamp cleanly on row 1: %+v, err=%v", rec1, err)
+	}
+	rec2, err := sBOM.ReadRecord(entries[1])
+	if err != nil || rec2.LineNum != 4 || rec2.Record.Severity != parser.SeverityError || rec2.Record.Message != "after blank line" {
+		t.Fatalf("row after blank line unexpected: %+v, err=%v", rec2, err)
+	}
+}

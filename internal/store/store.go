@@ -58,6 +58,13 @@ type StoreOptions struct {
 	MaxSamples int
 }
 
+type csvFileConfig struct {
+	enabled    bool
+	format     string
+	csvComma   rune
+	csvHeaders []string
+}
+
 // Store holds open files and indexed data.
 type Store struct {
 	mu            sync.RWMutex
@@ -65,6 +72,7 @@ type Store struct {
 	files         []*os.File
 	modTimes      []time.Time
 	isEVTX        []bool
+	csvConfigs    []csvFileConfig
 	fileOverviews []FileOverview
 	entries       []CompactEntry
 	samples       []LogRecord
@@ -220,6 +228,7 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 	store.files = make([]*os.File, len(discovered))
 	store.modTimes = make([]time.Time, len(discovered))
 	store.isEVTX = make([]bool, len(discovered))
+	store.csvConfigs = make([]csvFileConfig, len(discovered))
 
 	rnd := rand.New(rand.NewSource(42))
 	headKeep := opt.MaxSamples / 4
@@ -248,6 +257,13 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 			store.fileOverviews[idx] = overview
 			continue
 		}
+		csvCfg, err := detectDelimitedFileConfig(f, df.path)
+		if err != nil {
+			store.Close()
+			return nil, err
+		}
+		store.csvConfigs[idx] = csvCfg
+
 		overview := FileOverview{FileID: uint16(idx), Path: df.path, RelPath: df.relPath, SeverityCounts: map[parser.Severity]int{}}
 		store.fileOverviews[idx] = overview
 
@@ -258,6 +274,7 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		var hasPrevInFile bool
 		var lastTimestampNano int64
 		var lastSeverity parser.Severity
+		headerSkipped := false
 		formatCounts := map[string]int{}
 		layoutCounts := map[string]int{}
 		allFormatCounts := map[string]int{}
@@ -279,7 +296,6 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 			if err == io.EOF && len(line) == 0 {
 				break
 			}
-			totalLines++
 
 			rawLen := len(line)
 			if len(line) > 0 && line[len(line)-1] == '\n' {
@@ -303,7 +319,35 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 			offsetBefore := offset
 			offset += int64(rawLen)
 
-			rec := p.ParseLine(string(line))
+			lineStr := string(line)
+			if csvCfg.enabled {
+				if strings.TrimSpace(lineStr) == "" {
+					if err == io.EOF {
+						break
+					}
+					continue
+				}
+				if !headerSkipped {
+					headerSkipped = true
+					if err == io.EOF {
+						break
+					}
+					continue
+				}
+			}
+
+			totalLines++
+
+			var rec parser.ParsedRecord
+			if csvCfg.enabled {
+				if parsed, ok := p.ParseCSVRow(lineStr, csvCfg.csvHeaders, csvCfg.csvComma, csvCfg.format); ok {
+					rec = parsed
+				} else {
+					rec = p.ParseLine(lineStr)
+				}
+			} else {
+				rec = p.ParseLine(lineStr)
+			}
 			entry := CompactEntry{FileID: uint16(idx), LineNum: lineNum, ByteOffset: offsetBefore, ByteLen: uint32(len(line)), IsContinuation: rec.IsContinuation}
 
 			if rec.IsContinuation && hasPrevInFile {
@@ -374,6 +418,9 @@ func Open(rootPath string, opts ...StoreOptions) (*Store, error) {
 		}
 
 		overview.Format = dominantKey(formatCounts, allFormatCounts)
+		if overview.Format == "" && csvCfg.enabled {
+			overview.Format = csvCfg.format
+		}
 		overview.TimestampLayout = dominantKey(layoutCounts, nil)
 		store.fileOverviews[idx] = overview
 	}
@@ -445,7 +492,16 @@ func (s *Store) ReadRecord(entry CompactEntry) (LogRecord, error) {
 		return LogRecord{}, err
 	}
 	p := parser.NewParser(s.modTimes[entry.FileID].UTC())
-	rec := p.ParseLine(raw)
+	var rec parser.ParsedRecord
+	if cfg := s.csvConfigs[entry.FileID]; cfg.enabled {
+		if parsed, ok := p.ParseCSVRow(raw, cfg.csvHeaders, cfg.csvComma, cfg.format); ok {
+			rec = parsed
+		} else {
+			rec = p.ParseLine(raw)
+		}
+	} else {
+		rec = p.ParseLine(raw)
+	}
 	if entry.IsContinuation {
 		if entry.TimestampNano != 0 && !rec.HasTimestamp {
 			rec.Timestamp = time.Unix(0, entry.TimestampNano).UTC()
@@ -456,6 +512,46 @@ func (s *Store) ReadRecord(entry CompactEntry) (LogRecord, error) {
 		}
 	}
 	return LogRecord{FileID: entry.FileID, FilePath: ov.Path, RelPath: ov.RelPath, LineNum: entry.LineNum, RawLine: raw, Record: rec}, nil
+}
+
+func detectDelimitedFileConfig(f *os.File, path string) (csvFileConfig, error) {
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var sampleLines []string
+	var frag []byte
+	for len(sampleLines) < 10 {
+		part, err := reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			frag = append(frag, part...)
+			continue
+		}
+		line := append(frag, part...)
+		frag = frag[:0]
+		if err != nil && err != io.EOF {
+			return csvFileConfig{}, err
+		}
+		if err == io.EOF && len(line) == 0 {
+			break
+		}
+		trimmed := strings.TrimRight(string(line), "\r\n")
+		if strings.TrimSpace(trimmed) != "" {
+			sampleLines = append(sampleLines, trimmed)
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return csvFileConfig{}, err
+	}
+	if format, comma, headers, ok := parser.DetectDelimitedFormat(sampleLines, path); ok {
+		return csvFileConfig{
+			enabled:    true,
+			format:     format,
+			csvComma:   comma,
+			csvHeaders: headers,
+		}, nil
+	}
+	return csvFileConfig{}, nil
 }
 
 // dominantKey returns the key with highest count, tie-breaking lexicographically.
