@@ -296,6 +296,7 @@ func (s *Store) indexFile(df discoveredFile, isDir bool, opt StoreOptions, rnd *
 	var gzWarnings []string
 	logicalPath := df.path
 
+	// Check the open handle as a fallback in case the file changed between discovery and os.Open.
 	if df.isGzip || isGzipFile(f) {
 		compressed = true
 		tmp, tmpPath, warnings, gzErr := spoolGzipToTemp(f, maxGzipBytes)

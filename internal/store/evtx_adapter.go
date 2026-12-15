@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"os"
@@ -14,16 +13,7 @@ import (
 
 // isEVTXFile reports whether a file begins with the 8-byte EVTX magic header.
 func isEVTXFile(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var buf [8]byte
-	if _, err := io.ReadFull(f, buf[:]); err != nil {
-		return false
-	}
-	return evtx.IsEVTXHeader(buf[:])
+	return hasFileMagicPrefix(path, []byte(evtx.FileMagic))
 }
 
 func (s *Store) ingestEVTXFile(idx int, path, relPath string, f *os.File, size int64, opt StoreOptions, rnd *rand.Rand, headKeep, tailCap int, totalLines *int) (FileOverview, error) {
