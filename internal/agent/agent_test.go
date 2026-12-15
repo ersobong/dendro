@@ -1961,3 +1961,142 @@ func TestAgentAskMidBatchContextCancel(t *testing.T) {
 		t.Fatalf("expected history rolled back to system prompt, got len=%d", len(ag.History()))
 	}
 }
+
+func TestAgentAskStreaming(t *testing.T) {
+	t.Run("stream_true_tool_call_and_token_deltas", func(t *testing.T) {
+		st := setupTestStore(t, false)
+		var turn atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req llm.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode req: %v", err)
+			}
+			if !req.Stream {
+				t.Fatalf("expected req.Stream=true when AgentOptions.Stream=true")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			n := turn.Add(1)
+			if n == 1 {
+				fmt.Fprint(w, "data: {\"id\":\"s-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"get_log_overview\",\"arguments\":\"{\" }}]}}]}\n\n")
+				fmt.Fprint(w, "data: {\"id\":\"s-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				return
+			}
+			fmt.Fprint(w, "data: {\"id\":\"s-2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Auth \"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"s-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"failed at \"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"s-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[auth.log:2].\"},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		var events []AgentEvent
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+		ag, err := New(st, client, AgentOptions{
+			Stream: true,
+			OnEvent: func(ev AgentEvent) {
+				events = append(events, ev)
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		res, err := ag.Ask(context.Background(), "Summarize failures")
+		if err != nil {
+			t.Fatalf("Ask: %v", err)
+		}
+		if res.TurnsUsed != 2 || res.ToolCalls != 1 || res.Answer != "Auth failed at [auth.log:2]." {
+			t.Fatalf("unexpected streaming AnswerResult: %+v", res)
+		}
+
+		wantTypes := []AgentEventType{
+			EventLLMStart,
+			EventToolStart,
+			EventToolEnd,
+			EventLLMStart,
+			EventTokenDelta,
+			EventTokenDelta,
+			EventTokenDelta,
+			EventComplete,
+		}
+		if len(events) != len(wantTypes) {
+			t.Fatalf("got %d events (%+v), want %d", len(events), events, len(wantTypes))
+		}
+		for i, want := range wantTypes {
+			if events[i].Type != want {
+				t.Fatalf("event[%d].Type = %q, want %q", i, events[i].Type, want)
+			}
+		}
+		var streamed strings.Builder
+		for _, ev := range events {
+			if ev.Type == EventTokenDelta {
+				if ev.Turn != 2 {
+					t.Fatalf("expected EventTokenDelta Turn=2, got %d", ev.Turn)
+				}
+				streamed.WriteString(ev.Message)
+			}
+		}
+		if streamed.String() != "Auth failed at [auth.log:2]." {
+			t.Fatalf("reassembled EventTokenDelta = %q, want %q", streamed.String(), "Auth failed at [auth.log:2].")
+		}
+	})
+
+	t.Run("stream_false_uses_non_streaming", func(t *testing.T) {
+		st := setupTestStore(t, false)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req llm.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode req: %v", err)
+			}
+			if req.Stream {
+				t.Fatalf("expected req.Stream=false when AgentOptions.Stream=false")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+				ID: "ns-1",
+				Choices: []llm.Choice{{
+					FinishReason: "stop",
+					Message:      llm.Message{Role: "assistant", Content: "Non-streamed [auth.log:1]."},
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		var events []AgentEvent
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+		ag, err := New(st, client, AgentOptions{
+			Stream: false,
+			OnEvent: func(ev AgentEvent) {
+				events = append(events, ev)
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res, err := ag.Ask(context.Background(), "Check auth")
+		if err != nil {
+			t.Fatalf("Ask: %v", err)
+		}
+		if res.Answer != "Non-streamed [auth.log:1]." {
+			t.Fatalf("unexpected Answer: %q", res.Answer)
+		}
+		for _, ev := range events {
+			if ev.Type == EventTokenDelta {
+				t.Fatalf("unexpected EventTokenDelta when Stream=false: %+v", ev)
+			}
+		}
+
+		// Also verify Stream=true with OnEvent=nil falls back to non-streaming ChatCompletion.
+		agNoCallback, err := New(st, client, AgentOptions{Stream: true, OnEvent: nil})
+		if err != nil {
+			t.Fatalf("New(OnEvent=nil): %v", err)
+		}
+		res2, err := agNoCallback.Ask(context.Background(), "Check auth again")
+		if err != nil {
+			t.Fatalf("Ask(OnEvent=nil): %v", err)
+		}
+		if res2.Answer != "Non-streamed [auth.log:1]." {
+			t.Fatalf("unexpected Answer with OnEvent=nil: %q", res2.Answer)
+		}
+	})
+}

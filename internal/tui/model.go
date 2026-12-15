@@ -37,6 +37,7 @@ type Options struct {
 	BuildInfo     string
 	TargetPath    string
 	EventCh       <-chan agent.AgentEvent
+	Stream        bool
 }
 
 type transcriptEntry struct {
@@ -82,6 +83,7 @@ type Model struct {
 	turnStart         time.Time
 	cancelTurn        context.CancelFunc
 	liveEvents        []string
+	streamingBuf      strings.Builder
 	showToolsExpanded bool
 	showInspector     bool
 	showHelp          bool
@@ -144,7 +146,22 @@ func (m *Model) Shutdown() {
 		m.runCancel()
 	}
 	if m.askWG != nil {
-		m.askWG.Wait()
+		waitDone := make(chan struct{})
+		go func() {
+			m.askWG.Wait()
+			close(waitDone)
+		}()
+		for {
+			select {
+			case <-waitDone:
+				return
+			case _, ok := <-m.opts.EventCh:
+				if !ok {
+					<-waitDone
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -235,12 +252,30 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case agentEventMsg:
-		if line := formatAgentEvent(agent.AgentEvent(msg)); line != "" {
-			m.liveEvents = append(m.liveEvents, line)
-			if len(m.liveEvents) > 6 {
-				m.liveEvents = m.liveEvents[len(m.liveEvents)-6:]
+		ev := agent.AgentEvent(msg)
+		switch ev.Type {
+		case agent.EventTokenDelta:
+			if m.busy && ev.Message != "" {
+				m.streamingBuf.WriteString(ev.Message)
+				m.refreshViewport()
+			}
+		case agent.EventLLMStart, agent.EventToolStart:
+			m.streamingBuf.Reset()
+			if line := formatAgentEvent(ev); line != "" {
+				m.liveEvents = append(m.liveEvents, line)
+				if len(m.liveEvents) > 6 {
+					m.liveEvents = m.liveEvents[len(m.liveEvents)-6:]
+				}
 			}
 			m.refreshViewport()
+		default:
+			if line := formatAgentEvent(ev); line != "" {
+				m.liveEvents = append(m.liveEvents, line)
+				if len(m.liveEvents) > 6 {
+					m.liveEvents = m.liveEvents[len(m.liveEvents)-6:]
+				}
+				m.refreshViewport()
+			}
 		}
 		return m, waitForEventCmd(m.runCtx, m.opts.EventCh)
 
@@ -250,6 +285,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancelTurn()
 			m.cancelTurn = nil
 		}
+		m.streamingBuf.Reset()
 		m.liveEvents = nil
 		if msg.err != nil {
 			if errors.Is(msg.err, context.Canceled) {
@@ -424,6 +460,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.entries = append(m.entries, transcriptEntry{User: txt})
 		m.busy = true
 		m.turnStart = time.Now()
+		m.streamingBuf.Reset()
 		m.liveEvents = nil
 		m.autoScroll = true
 		turnCtx, cancel := context.WithCancel(m.runCtx)

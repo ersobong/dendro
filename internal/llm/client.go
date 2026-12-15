@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -65,6 +66,7 @@ type ChatRequest struct {
 	Tools       []Tool    `json:"tools,omitempty"`
 	Temperature *float64  `json:"temperature,omitempty"`
 	MaxTokens   int       `json:"max_tokens,omitempty"`
+	Stream      bool      `json:"stream,omitempty"`
 }
 
 // Choice represents a single choice in a chat response.
@@ -476,11 +478,9 @@ func (c *Client) DetectContextWindow(ctx context.Context) (tokens int, source st
 	return config.DefaultContextWindowForModel(c.cfg.Model)
 }
 
-// ChatCompletion performs a chat completion request.
-func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatResponse, error) {
-	var respChat ChatResponse
+func (c *Client) doChatRequest(ctx context.Context, req ChatRequest, accept string) (*http.Response, error) {
 	if len(req.Messages) == 0 {
-		return respChat, errors.New("no messages provided")
+		return nil, errors.New("no messages provided")
 	}
 	if strings.TrimSpace(req.Model) == "" {
 		if c.cfg.Model != "" {
@@ -492,48 +492,316 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatRespo
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
-		return respChat, err
+		return nil, err
 	}
 	chatURL := fmt.Sprintf("%s/chat/completions", c.cfg.BaseURL)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return respChat, err
+		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if accept != "" {
+		httpReq.Header.Set("Accept", accept)
+	}
 	if c.cfg.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return respChat, err
+		return nil, err
 	}
-	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes+1))
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		body, readErr := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes+1))
+		httpResp.Body.Close()
+		if readErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, readErr
+		}
+		if len(body) > maxResponseBytes {
+			return nil, errors.New("response body exceeds 10 MiB limit")
+		}
+		if ctxErr := parseContextLengthExceededError(httpResp.StatusCode, body); ctxErr != nil {
+			return nil, ctxErr
+		}
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 200 {
+			snippet = snippet[:200] + "..."
+		}
+		return nil, fmt.Errorf("chat completion failed status %d: %s", httpResp.StatusCode, snippet)
+	}
+	return httpResp, nil
+}
+
+func decodeJSONChatResponse(r io.Reader) (ChatResponse, error) {
+	var respChat ChatResponse
+	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
 	if err != nil {
 		return respChat, err
 	}
 	if len(body) > maxResponseBytes {
 		return respChat, errors.New("response body exceeds 10 MiB limit")
 	}
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		if ctxErr := parseContextLengthExceededError(httpResp.StatusCode, body); ctxErr != nil {
-			return respChat, ctxErr
-		}
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 200 {
-			snippet = snippet[:200] + "..."
-		}
-		return respChat, fmt.Errorf("chat completion failed status %d: %s", httpResp.StatusCode, snippet)
-	}
-
 	if err := json.Unmarshal(body, &respChat); err != nil {
 		return respChat, err
 	}
 	if len(respChat.Choices) == 0 {
 		return respChat, errors.New("empty choices in chat response")
 	}
+	return respChat, nil
+}
+
+// ChatCompletion performs a chat completion request.
+func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatResponse, error) {
+	httpResp, err := c.doChatRequest(ctx, req, "")
+	if err != nil {
+		return ChatResponse{}, err
+	}
+	defer httpResp.Body.Close()
+	return decodeJSONChatResponse(httpResp.Body)
+}
+
+type sseToolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type sseDelta struct {
+	Role      string             `json:"role"`
+	Content   string             `json:"content"`
+	ToolCalls []sseToolCallDelta `json:"tool_calls"`
+}
+
+type sseChoice struct {
+	Index        int      `json:"index"`
+	Delta        sseDelta `json:"delta"`
+	FinishReason *string  `json:"finish_reason"`
+}
+
+type sseChunk struct {
+	ID      string          `json:"id"`
+	Model   string          `json:"model"`
+	Choices []sseChoice     `json:"choices"`
+	Usage   *Usage          `json:"usage"`
+	Error   json.RawMessage `json:"error"`
+}
+
+func parseSSEChunkError(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && strings.TrimSpace(obj.Message) != "" {
+		return strings.TrimSpace(obj.Message)
+	}
+	var msg string
+	if err := json.Unmarshal(raw, &msg); err == nil && strings.TrimSpace(msg) != "" {
+		return strings.TrimSpace(msg)
+	}
+	return trimmed
+}
+
+// ChatCompletionStream performs a streaming chat completion request using OpenAI-compatible SSE,
+// invoking onDelta as content deltas arrive and returning the assembled ChatResponse.
+// If the server returns a non-SSE JSON ChatResponse, it decodes it gracefully as a fallback.
+func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDelta func(contentDelta string)) (ChatResponse, error) {
+	req.Stream = true
+	httpResp, err := c.doChatRequest(ctx, req, "text/event-stream, application/json")
+	if err != nil {
+		return ChatResponse{}, err
+	}
+	defer httpResp.Body.Close()
+
+	contentType := strings.ToLower(strings.TrimSpace(httpResp.Header.Get("Content-Type")))
+	if strings.Contains(contentType, "application/json") {
+		respChat, err := decodeJSONChatResponse(httpResp.Body)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ChatResponse{}, ctxErr
+			}
+			return ChatResponse{}, err
+		}
+		if onDelta != nil && respChat.Choices[0].Message.Content != "" {
+			onDelta(respChat.Choices[0].Message.Content)
+		}
+		return respChat, nil
+	}
+
+	reader := bufio.NewReader(io.LimitReader(httpResp.Body, maxResponseBytes+1))
+	if !strings.Contains(contentType, "text/event-stream") {
+		for {
+			b, readErr := reader.ReadByte()
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					return ChatResponse{}, errors.New("empty choices in chat response")
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ChatResponse{}, ctxErr
+				}
+				return ChatResponse{}, readErr
+			}
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			_ = reader.UnreadByte()
+			if b == '{' {
+				respChat, err := decodeJSONChatResponse(reader)
+				if err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ChatResponse{}, ctxErr
+					}
+					return ChatResponse{}, err
+				}
+				if onDelta != nil && respChat.Choices[0].Message.Content != "" {
+					onDelta(respChat.Choices[0].Message.Content)
+				}
+				return respChat, nil
+			}
+			break
+		}
+	}
+
+	var (
+		respChat       ChatResponse
+		totalBytes     int
+		role           string
+		contentBuf     strings.Builder
+		finishReason   string
+		seenChoice     bool
+		toolCallsByIdx = make(map[int]*ToolCall)
+		toolArgBufs    = make(map[int]*strings.Builder)
+	)
+
+	for {
+		line, readErr := reader.ReadString('\n')
+		totalBytes += len(line)
+		if totalBytes > maxResponseBytes {
+			return respChat, errors.New("response body exceeds 10 MiB limit")
+		}
+
+		trimmedLine := strings.TrimRight(line, "\r\n")
+		if trimmedLine != "" && !strings.HasPrefix(trimmedLine, ":") && strings.HasPrefix(trimmedLine, "data:") {
+			payload := strings.TrimPrefix(trimmedLine, "data:")
+			payload = strings.TrimPrefix(payload, " ")
+			if strings.TrimSpace(payload) == "[DONE]" {
+				break
+			}
+			if strings.TrimSpace(payload) != "" {
+				var chunk sseChunk
+				if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+					return respChat, fmt.Errorf("invalid SSE chunk: %w", err)
+				}
+				if errMsg := parseSSEChunkError(chunk.Error); errMsg != "" {
+					return respChat, fmt.Errorf("stream error: %s", errMsg)
+				}
+				if chunk.ID != "" {
+					respChat.ID = chunk.ID
+				}
+				if chunk.Model != "" {
+					respChat.Model = chunk.Model
+				}
+				if chunk.Usage != nil {
+					respChat.Usage = *chunk.Usage
+				}
+				for _, ch := range chunk.Choices {
+					if ch.Index != 0 {
+						continue
+					}
+					seenChoice = true
+					if ch.Delta.Role != "" {
+						role = ch.Delta.Role
+					}
+					if ch.Delta.Content != "" {
+						contentBuf.WriteString(ch.Delta.Content)
+						if onDelta != nil {
+							onDelta(ch.Delta.Content)
+						}
+					}
+					if ch.FinishReason != nil && *ch.FinishReason != "" {
+						finishReason = *ch.FinishReason
+					}
+					for _, tcd := range ch.Delta.ToolCalls {
+						tc, ok := toolCallsByIdx[tcd.Index]
+						if !ok {
+							tc = &ToolCall{}
+							toolCallsByIdx[tcd.Index] = tc
+							toolArgBufs[tcd.Index] = &strings.Builder{}
+						}
+						if tcd.ID != "" {
+							tc.ID = tcd.ID
+						}
+						if tcd.Type != "" {
+							tc.Type = tcd.Type
+						}
+						if tcd.Function.Name != "" {
+							tc.Function.Name += tcd.Function.Name
+						}
+						if tcd.Function.Arguments != "" {
+							toolArgBufs[tcd.Index].WriteString(tcd.Function.Arguments)
+						}
+					}
+				}
+			}
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return respChat, ctxErr
+			}
+			return respChat, readErr
+		}
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return respChat, ctxErr
+	}
+	if !seenChoice {
+		return respChat, errors.New("empty choices in chat response")
+	}
+	if role == "" {
+		role = "assistant"
+	}
+
+	var toolCalls []ToolCall
+	if len(toolCallsByIdx) > 0 {
+		indices := make([]int, 0, len(toolCallsByIdx))
+		for idx := range toolCallsByIdx {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		toolCalls = make([]ToolCall, 0, len(indices))
+		for _, idx := range indices {
+			tc := *toolCallsByIdx[idx]
+			if tc.Type == "" {
+				tc.Type = "function"
+			}
+			tc.Function.Arguments = toolArgBufs[idx].String()
+			toolCalls = append(toolCalls, tc)
+		}
+	}
+
+	respChat.Choices = []Choice{{
+		Index: 0,
+		Message: Message{
+			Role:      role,
+			Content:   contentBuf.String(),
+			ToolCalls: toolCalls,
+		},
+		FinishReason: finishReason,
+	}}
 	return respChat, nil
 }

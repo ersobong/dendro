@@ -34,8 +34,12 @@ func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {
 	case "/schema":
 		m.entries = append(m.entries, transcriptEntry{System: formatSchema(m.opts.Schema, m.styles)})
 	case "/model":
+		streamStatus := "off"
+		if m.opts.Stream {
+			streamStatus = "on"
+		}
 		m.entries = append(m.entries, transcriptEntry{
-			System: fmt.Sprintf("BaseURL: %s | Model: %s | ContextWindow: %d", m.opts.BaseURL, m.opts.ModelName, m.opts.ContextWindow),
+			System: fmt.Sprintf("BaseURL: %s | Model: %s | ContextWindow: %d | stream: %s", m.opts.BaseURL, m.opts.ModelName, m.opts.ContextWindow, streamStatus),
 		})
 	case "/version":
 		info := m.opts.BuildInfo
@@ -213,6 +217,11 @@ func (m *Model) refreshViewport() {
 	}
 
 	if m.busy {
+		if strings.TrimSpace(m.streamingBuf.String()) != "" {
+			sb.WriteString(m.styles.AssistantHeader.Render("Dendro") + "\n")
+			sb.WriteString(RenderMarkdown(m.streamingBuf.String(), wrapW, m.styles))
+			sb.WriteString("\n")
+		}
 		elapsed := time.Since(m.turnStart).Truncate(100 * time.Millisecond)
 		sb.WriteString(fmt.Sprintf("%s Investigating logs (%s)...\n", m.spinner.View(), elapsed))
 		for _, line := range m.liveEvents {

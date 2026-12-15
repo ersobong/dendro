@@ -44,11 +44,12 @@ type AnswerResult struct {
 type AgentEventType string
 
 const (
-	EventLLMStart  AgentEventType = "llm_start"
-	EventToolStart AgentEventType = "tool_start"
-	EventToolEnd   AgentEventType = "tool_end"
-	EventComplete  AgentEventType = "complete"
-	EventError     AgentEventType = "error"
+	EventLLMStart   AgentEventType = "llm_start"
+	EventTokenDelta AgentEventType = "token_delta"
+	EventToolStart  AgentEventType = "tool_start"
+	EventToolEnd    AgentEventType = "tool_end"
+	EventComplete   AgentEventType = "complete"
+	EventError      AgentEventType = "error"
 )
 
 // AgentEvent describes a single lifecycle event during Agent.Ask.
@@ -69,6 +70,7 @@ type AgentOptions struct {
 	Schema        *schema.SchemaReport
 	ContextBudget *config.ContextBudget
 	OnEvent       func(AgentEvent)
+	Stream        bool
 }
 
 // Agent orchestrates multi-turn tool-calling log investigations.
@@ -84,6 +86,7 @@ type Agent struct {
 	budget   config.ContextBudget
 	messages []llm.Message
 	onEvent  func(AgentEvent)
+	stream   bool
 }
 
 func normalizeContextBudget(b *config.ContextBudget) config.ContextBudget {
@@ -145,6 +148,7 @@ func New(st *store.Store, client *llm.Client, opts ...AgentOptions) (*Agent, err
 	hasSchema := false
 	budget := normalizeContextBudget(nil)
 	var onEvent func(AgentEvent)
+	stream := false
 	if len(opts) > 0 {
 		if opts[0].MaxTurns > 0 {
 			maxTurns = opts[0].MaxTurns
@@ -157,6 +161,7 @@ func New(st *store.Store, client *llm.Client, opts ...AgentOptions) (*Agent, err
 			budget = normalizeContextBudget(opts[0].ContextBudget)
 		}
 		onEvent = opts[0].OnEvent
+		stream = opts[0].Stream
 	}
 	if !hasSchema {
 		rep = schema.ProfileStore(st)
@@ -169,6 +174,7 @@ func New(st *store.Store, client *llm.Client, opts ...AgentOptions) (*Agent, err
 		budget:   budget,
 		messages: []llm.Message{{Role: "system", Content: systemPrompt}},
 		onEvent:  onEvent,
+		stream:   stream,
 	}, nil
 }
 
@@ -291,10 +297,26 @@ func (a *Agent) Ask(ctx context.Context, question string) (AnswerResult, error) 
 				Type: EventLLMStart,
 				Turn: turn,
 			})
-			resp, err := a.client.ChatCompletion(ctx, llm.ChatRequest{
+			req := llm.ChatRequest{
 				Messages: a.messages,
 				Tools:    tools,
-			})
+			}
+			var resp llm.ChatResponse
+			var err error
+			if a.stream && a.onEvent != nil {
+				resp, err = a.client.ChatCompletionStream(ctx, req, func(delta string) {
+					if delta == "" {
+						return
+					}
+					a.emit(AgentEvent{
+						Type:    EventTokenDelta,
+						Turn:    turn,
+						Message: delta,
+					})
+				})
+			} else {
+				resp, err = a.client.ChatCompletion(ctx, req)
+			}
 			if err != nil {
 				var ctxErr *llm.ContextLengthExceededError
 				if errors.As(err, &ctxErr) && !retriedOverflow {

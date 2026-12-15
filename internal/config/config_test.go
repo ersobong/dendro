@@ -18,6 +18,7 @@ func clearProviderEnv(t *testing.T) {
 		"DENDRO_API_KEY", "OPENAI_API_KEY",
 		"DENDRO_TIMEOUT_SECONDS", "DENDRO_MAX_TURNS",
 		"DENDRO_CONTEXT_WINDOW", "OPENAI_CONTEXT_WINDOW",
+		"DENDRO_STREAM",
 	} {
 		t.Setenv(k, "")
 	}
@@ -48,6 +49,9 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.NoLLM || cfg.JSONOutput {
 		t.Errorf("expected NoLLM and JSONOutput to be false by default")
+	}
+	if !cfg.Stream {
+		t.Errorf("expected Stream to be true by default")
 	}
 	if cfg.ContextWindow != 0 || cfg.ContextWindowSource != "" {
 		t.Errorf("expected ContextWindow 0 and empty source by default, got %d %q", cfg.ContextWindow, cfg.ContextWindowSource)
@@ -586,5 +590,106 @@ func TestContextWindowBoundariesAndPhiHeuristic(t *testing.T) {
 		if tokens != 8192 || src != "model_heuristic" {
 			t.Fatalf("DefaultContextWindowForModel(%q) = (%d, %q), want (8192, model_heuristic)", m, tokens, src)
 		}
+	}
+}
+
+func TestStreamConfigPrecedence(t *testing.T) {
+	// 1. Default is true even when .dendro.json omits "stream"
+	clearProviderEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	cfgPath := filepath.Join(workDir, ".dendro.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"model":"m1"}`), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if !cfg.Stream {
+		t.Fatalf("expected Stream=true when omitted in .dendro.json, got false")
+	}
+
+	// 2. .dendro.json "stream": false disables streaming
+	if err := os.WriteFile(cfgPath, []byte(`{"stream":false}`), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if cfg.Stream {
+		t.Fatalf("expected Stream=false from .dendro.json, got true")
+	}
+
+	// 3. DENDRO_STREAM env var overrides config file (true/1/false/0, case-insensitive)
+	for _, tc := range []struct {
+		envVal string
+		want   bool
+	}{
+		{"true", true},
+		{"TRUE", true},
+		{"1", true},
+		{"false", false},
+		{"FALSE", false},
+		{"0", false},
+	} {
+		clearProviderEnv(t)
+		t.Setenv("DENDRO_STREAM", tc.envVal)
+		cfg, err = LoadFromDir(workDir, FlagOverrides{})
+		if err != nil {
+			t.Fatalf("LoadFromDir(DENDRO_STREAM=%q): %v", tc.envVal, err)
+		}
+		if cfg.Stream != tc.want {
+			t.Fatalf("DENDRO_STREAM=%q: got Stream=%v, want %v", tc.envVal, cfg.Stream, tc.want)
+		}
+	}
+
+	// Invalid DENDRO_STREAM returns error
+	clearProviderEnv(t)
+	t.Setenv("DENDRO_STREAM", "maybe")
+	if _, err := LoadFromDir(workDir, FlagOverrides{}); err == nil {
+		t.Fatal("expected error for invalid DENDRO_STREAM")
+	}
+
+	// 4. CLI flags (--stream / --no-stream) override DENDRO_STREAM and .dendro.json
+	clearProviderEnv(t)
+	t.Setenv("DENDRO_STREAM", "false")
+	var opts FlagOverrides
+	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
+	BindFlags(fs, &opts)
+	if err := fs.Parse([]string{"--stream"}); err != nil {
+		t.Fatalf("parse --stream: %v", err)
+	}
+	cfg, err = LoadFromDir(workDir, opts)
+	if err != nil {
+		t.Fatalf("LoadFromDir(--stream): %v", err)
+	}
+	if !cfg.Stream {
+		t.Fatalf("expected --stream to override DENDRO_STREAM=false")
+	}
+
+	clearProviderEnv(t)
+	t.Setenv("DENDRO_STREAM", "true")
+	opts = FlagOverrides{}
+	fs = flag.NewFlagSet("dendro", flag.ContinueOnError)
+	BindFlags(fs, &opts)
+	if err := fs.Parse([]string{"--no-stream"}); err != nil {
+		t.Fatalf("parse --no-stream: %v", err)
+	}
+	cfg, err = LoadFromDir(workDir, opts)
+	if err != nil {
+		t.Fatalf("LoadFromDir(--no-stream): %v", err)
+	}
+	if cfg.Stream {
+		t.Fatalf("expected --no-stream to override DENDRO_STREAM=true")
+	}
+
+	// Check String() and LogValue() include stream
+	if !strings.Contains(cfg.String(), "Stream=false") {
+		t.Errorf("cfg.String() missing Stream=false: %s", cfg.String())
+	}
+	if !strings.Contains(cfg.LogValue().String(), "stream=false") {
+		t.Errorf("cfg.LogValue() missing stream=false: %s", cfg.LogValue().String())
 	}
 }

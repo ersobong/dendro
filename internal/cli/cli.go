@@ -140,7 +140,8 @@ func usage() string {
 Commands:
   inspect <path> [--no-llm] [--json]   Inspect log dataset at <path>
   ask <path> <question> [--json]       Ask a question about logs at <path>
-  chat <path> [--plain]                Interactive chat session (TUI or --plain REPL)
+  chat <path> [--plain] [--stream|--no-stream]
+                                       Interactive chat session (TUI or --plain REPL)
   version [--json]                     Show version and build metadata
 
 Options:
@@ -154,6 +155,8 @@ Options:
   --no-llm             Disable LLM usage for deterministic-only inspection
   --json               Emit machine-readable JSON output
   --plain              Force plain-text REPL instead of TUI for chat
+  --stream             Enable token-by-token streaming in interactive TUI chat (default true)
+  --no-stream          Disable token-by-token streaming in interactive TUI chat
   -h, --help           Show this help message
   --version            Show version`
 }
@@ -319,15 +322,16 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 	})
 
 	if !cfg.Plain && isInteractiveTTY(stdin, stdout) {
-		eventCh := make(chan agent.AgentEvent, 64)
+		eventCh := make(chan agent.AgentEvent, 512)
 		ag, err := agent.New(st, client, agent.AgentOptions{
 			MaxTurns:      cfg.MaxTurns,
 			Schema:        &rep,
 			ContextBudget: &budget,
+			Stream:        cfg.Stream,
 			OnEvent: func(ev agent.AgentEvent) {
 				select {
 				case eventCh <- ev:
-				default:
+				case <-ctx.Done():
 				}
 			},
 		})
@@ -346,6 +350,7 @@ func runChat(ctx context.Context, pos []string, cfg config.Config, stdin io.Read
 			BuildInfo:     FormatVersion(bi),
 			TargetPath:    path,
 			EventCh:       eventCh,
+			Stream:        cfg.Stream,
 		})
 		close(eventCh)
 		return err

@@ -696,3 +696,175 @@ func TestAltEnterInsertsNewlineWithoutSubmitting(t *testing.T) {
 	}
 	_ = cmd
 }
+
+func TestLiveStreamingTokensAndSmartAutoScroll(t *testing.T) {
+	opts := testOptions(&fakeAgent{}, newTestRecorder())
+	opts.Stream = true
+	m := NewModel(context.Background(), opts)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 18})
+
+	m.composer.SetValue("Explain errors")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.busy {
+		t.Fatal("expected busy=true after Enter")
+	}
+
+	// Turn 1 preamble followed by tool start should reset streamingBuf cleanly.
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventLLMStart, Turn: 1}))
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "stale preamble"}))
+	if !strings.Contains(m.View(), "stale preamble") {
+		t.Fatalf("expected live delta in View():\n%s", m.View())
+	}
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventToolStart, Turn: 1, ToolName: "query_logs", Arguments: "{}"}))
+	if m.streamingBuf.Len() != 0 || strings.Contains(m.View(), "stale preamble") {
+		t.Fatalf("expected streamingBuf reset on EventToolStart, got len=%d view:\n%s", m.streamingBuf.Len(), m.View())
+	}
+
+	// Turn 2 streams many lines; smart autoScroll keeps viewport at bottom initially.
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventLLMStart, Turn: 2}))
+	for i := 1; i <= 25; i++ {
+		m.Update(agentEventMsg(agent.AgentEvent{
+			Type:    agent.EventTokenDelta,
+			Turn:    2,
+			Message: "Line " + string(rune('A'+(i-1)%26)) + " [gateway.log:8]\n",
+		}))
+	}
+	if !m.autoScroll || !m.viewport.AtBottom() {
+		t.Fatalf("expected autoScroll=true and viewport AtBottom() while streaming, autoScroll=%v atBottom=%v", m.autoScroll, m.viewport.AtBottom())
+	}
+	if !strings.Contains(m.View(), "Line Y") {
+		t.Fatalf("expected streamed tail line in View():\n%s", m.View())
+	}
+
+	// User scrolls up with Home: autoScroll turns off and stays off on further deltas.
+	m.Update(tea.KeyMsg{Type: tea.KeyHome})
+	if m.autoScroll {
+		t.Fatal("expected autoScroll=false after KeyHome")
+	}
+	offsetAfterHome := m.viewport.YOffset
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 2, Message: "Final streamed tail\n"}))
+	if m.autoScroll {
+		t.Fatal("expected autoScroll to stay false after subsequent delta")
+	}
+	if m.viewport.YOffset != offsetAfterHome {
+		t.Fatalf("expected viewport YOffset to stay at %d, jumped to %d", offsetAfterHome, m.viewport.YOffset)
+	}
+
+	// Finalized askResultMsg clears streamingBuf and renders finalized answer.
+	m.Update(askResultMsg{
+		question: "Explain errors",
+		result: agent.AnswerResult{
+			Answer:    "Final **markdown** summary [gateway.log:8].",
+			TurnsUsed: 2,
+		},
+	})
+	if m.busy {
+		t.Fatal("expected busy=false after askResultMsg")
+	}
+	if m.streamingBuf.Len() != 0 {
+		t.Fatalf("expected streamingBuf cleared after askResultMsg, got %q", m.streamingBuf.String())
+	}
+	view := m.View()
+	if !strings.Contains(view, "Final") || !strings.Contains(view, "summary") || strings.Contains(view, "Final streamed tail") {
+		t.Fatalf("expected finalized answer replacing streaming buffer:\n%s", view)
+	}
+}
+
+func TestStreamingCancelCtrlCAndSlashModelStatus(t *testing.T) {
+	// 1. Ctrl+C cancellation clears streaming buffer cleanly.
+	ag := &fakeAgent{block: true}
+	opts := testOptions(ag, newTestRecorder())
+	opts.Stream = true
+	m := NewModel(context.Background(), opts)
+	defer m.Shutdown()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.composer.SetValue("Stream then cancel")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "Partial streamed chunk"}))
+	if !strings.Contains(m.View(), "Partial streamed chunk") {
+		t.Fatalf("expected partial streamed chunk before cancel:\n%s", m.View())
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m.Update(askResultMsg{question: "Stream then cancel", err: context.Canceled})
+	if m.busy || m.streamingBuf.Len() != 0 {
+		t.Fatalf("expected busy=false and empty streamingBuf after cancel, busy=%v len=%d", m.busy, m.streamingBuf.Len())
+	}
+	view := m.View()
+	if !strings.Contains(view, "Turn cancelled.") || strings.Contains(view, "Partial streamed chunk") {
+		t.Fatalf("expected Turn cancelled and cleared streaming chunk:\n%s", view)
+	}
+
+	// 2. /model shows stream: on when Stream=true and stream: off when Stream=false.
+	m.composer.SetValue("/model")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.View(), "stream: on") {
+		t.Fatalf("expected /model to show stream: on:\n%s", m.View())
+	}
+
+	optsOff := testOptions(&fakeAgent{}, newTestRecorder())
+	optsOff.Stream = false
+	mOff := NewModel(context.Background(), optsOff)
+	mOff.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	mOff.composer.SetValue("/model")
+	mOff.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(mOff.View(), "stream: off") {
+		t.Fatalf("expected /model to show stream: off:\n%s", mOff.View())
+	}
+}
+
+func TestHeadlessProgramStreamingEventChannel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	eventCh := make(chan agent.AgentEvent, 16)
+	ag := &streamingFakeAgent{eventCh: eventCh, done: make(chan struct{})}
+	opts := testOptions(ag, newTestRecorder())
+	opts.EventCh = eventCh
+	opts.Stream = true
+
+	m := NewModel(ctx, opts)
+	p, done := startHeadlessProgram(t, ctx, m)
+
+	p.Send(tea.WindowSizeMsg{Width: 80, Height: 24})
+	p.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("stream check")})
+	p.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+	select {
+	case <-ag.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamingFakeAgent to finish")
+	}
+
+	// Allow Bubble Tea loop to process askResultMsg, then quit cleanly.
+	time.Sleep(50 * time.Millisecond)
+	p.Send(tea.KeyMsg{Type: tea.KeyCtrlD})
+	waitProgramAndShutdown(t, done, m)
+
+	view := m.View()
+	if !strings.Contains(view, "Streamed complete answer [gateway.log:8].") {
+		t.Fatalf("expected finalized streamed answer in headless program view:\n%s", view)
+	}
+}
+
+type streamingFakeAgent struct {
+	eventCh chan<- agent.AgentEvent
+	done    chan struct{}
+}
+
+func (s *streamingFakeAgent) Ask(_ context.Context, _ string) (agent.AnswerResult, error) {
+	s.eventCh <- agent.AgentEvent{Type: agent.EventLLMStart, Turn: 1}
+	s.eventCh <- agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "Streamed "}
+	s.eventCh <- agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "complete answer [gateway.log:8]."}
+	s.eventCh <- agent.AgentEvent{Type: agent.EventComplete, Turn: 1}
+	if s.done != nil {
+		close(s.done)
+	}
+	return agent.AnswerResult{
+		Answer:    "Streamed complete answer [gateway.log:8].",
+		TurnsUsed: 1,
+	}, nil
+}
+
+func (s *streamingFakeAgent) ResetHistory() {}

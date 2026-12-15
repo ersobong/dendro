@@ -786,3 +786,53 @@ func TestAskEVTX_EndToEnd(t *testing.T) {
 		t.Fatalf("ask output missing expected citation or user: %s", out)
 	}
 }
+
+func TestStreamAndNoStreamCLIFlags(t *testing.T) {
+	// --help documents --stream and --no-stream
+	helpOut, _, err := runCLI(t, []string{"--help"}, nil)
+	if err != nil {
+		t.Fatalf("--help failed: %v", err)
+	}
+	if !strings.Contains(helpOut, "--stream") || !strings.Contains(helpOut, "--no-stream") {
+		t.Fatalf("--help missing --stream / --no-stream:\n%s", helpOut)
+	}
+
+	// ask and plain chat keep non-streaming ChatCompletion (req.Stream == false) even with --stream
+	var sawStreamTrue atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var req llm.ChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Stream {
+			sawStreamTrue.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(llm.ChatResponse{
+			Choices: []llm.Choice{{Message: llm.Message{Role: "assistant", Content: "Answer [auth.log:1]."}}},
+		})
+	}))
+	defer srv.Close()
+
+	// ask with default config (Stream=true in config, but ask stays non-streaming)
+	out, errOut, err := runCLI(t, []string{"ask", "../../testdata/mixed", "Check", "--base-url", srv.URL, "--api-key", "k", "--model", "m"}, nil)
+	if err != nil || errOut != "" || !strings.Contains(out, "[auth.log:1]") {
+		t.Fatalf("ask failed: err=%v stderr=%q out=%q", err, errOut, out)
+	}
+	if sawStreamTrue.Load() {
+		t.Fatal("expected dendro ask to use non-streaming ChatCompletion (req.Stream=false)")
+	}
+
+	// chat --plain --no-stream and chat --plain --stream both parse cleanly
+	for _, flag := range []string{"--no-stream", "--stream"} {
+		out, errOut, err = runCLI(t, []string{"chat", "../../testdata/mixed", "--plain", flag, "--base-url", srv.URL, "--api-key", "k", "--model", "m"}, strings.NewReader("Check\n/quit\n"))
+		if err != nil || errOut != "" || !strings.Contains(out, "[auth.log:1]") {
+			t.Fatalf("chat %s failed: err=%v stderr=%q out=%q", flag, err, errOut, out)
+		}
+	}
+	if sawStreamTrue.Load() {
+		t.Fatal("expected plain REPL chat to use non-streaming ChatCompletion (req.Stream=false)")
+	}
+}
