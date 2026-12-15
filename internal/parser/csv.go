@@ -112,6 +112,8 @@ func (p *Parser) ParseCSVRow(line string, headers []string, comma rune, format s
 }
 
 // ParseCSVRowWithDetector parses a single CSV or TSV data row using headers and det.
+// Note: store.Open indexes CSV/TSV files line-by-line, so RFC 4180 multi-line quoted
+// newlines inside a single cell fall back to ParseLine per physical line.
 func ParseCSVRowWithDetector(line string, headers []string, comma rune, format string, det *TimestampDetector) (ParsedRecord, bool) {
 	if len(headers) == 0 || strings.TrimSpace(line) == "" {
 		return ParsedRecord{}, false
