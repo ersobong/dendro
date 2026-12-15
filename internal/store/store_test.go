@@ -2,14 +2,17 @@ package store
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ersobong/dendro/internal/evtxtest"
 	"github.com/ersobong/dendro/internal/parser"
@@ -1005,5 +1008,583 @@ func TestCSV_HeaderOnlyBOMAndBlankLines(t *testing.T) {
 	rec2, err := sBOM.ReadRecord(entries[1])
 	if err != nil || rec2.LineNum != 4 || rec2.Record.Severity != parser.SeverityError || rec2.Record.Message != "after blank line" {
 		t.Fatalf("row after blank line unexpected: %+v, err=%v", rec2, err)
+	}
+}
+
+func writeGzipFile(t *testing.T, dir, name string, streams ...[]byte) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	var buf bytes.Buffer
+	for _, stream := range streams {
+		gz := gzip.NewWriter(&buf)
+		if _, err := gz.Write(stream); err != nil {
+			t.Fatalf("gzip write %s: %v", name, err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatalf("gzip close %s: %v", name, err)
+		}
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write gzip file %s: %v", path, err)
+	}
+	return path
+}
+
+func TestGzip_FormatsQueryAggregateAndReadRecord(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. JSONL (.jsonl.gz)
+	jsonlPath := writeGzipFile(t, dir, "app.jsonl.gz", []byte(
+		`{"timestamp":"2026-12-14T10:00:00Z","level":"info","service":"api","message":"started"}`+"\n"+
+			`{"timestamp":"2026-12-14T10:00:05Z","level":"error","service":"api","message":"db timeout","code":504}`+"\n",
+	))
+	sJSONL, err := Open(jsonlPath)
+	if err != nil {
+		t.Fatalf("Open app.jsonl.gz failed: %v", err)
+	}
+	defer sJSONL.Close()
+
+	filesJSONL := sJSONL.Files()
+	if len(filesJSONL) != 1 || !filesJSONL[0].Compressed || filesJSONL[0].Format != parser.FormatJSONL || filesJSONL[0].LineCount != 2 {
+		t.Fatalf("unexpected jsonl.gz file overview: %+v", filesJSONL)
+	}
+	qErr, err := sJSONL.Query(QueryFilter{Severities: []parser.Severity{parser.SeverityError}})
+	if err != nil || qErr.TotalMatches != 1 || qErr.Records[0].RelPath != "app.jsonl.gz" || qErr.Records[0].LineNum != 2 {
+		t.Fatalf("jsonl.gz Query unexpected: %+v, err=%v", qErr, err)
+	}
+	entriesJSONL := sJSONL.Entries()
+	raw2, err := sJSONL.ReadRawLine(entriesJSONL[1])
+	if err != nil || !strings.Contains(raw2, "db timeout") {
+		t.Fatalf("jsonl.gz ReadRawLine unexpected: %q, err=%v", raw2, err)
+	}
+	rec2, err := sJSONL.ReadRecord(entriesJSONL[1])
+	if err != nil || rec2.RelPath != "app.jsonl.gz" || rec2.Record.Severity != parser.SeverityError {
+		t.Fatalf("jsonl.gz ReadRecord unexpected: %+v, err=%v", rec2, err)
+	}
+
+	// 2. Syslog (auth.log.1.gz)
+	syslogPath := writeGzipFile(t, dir, "auth.log.1.gz", []byte(
+		"<38>1 2026-12-14T10:01:00Z host01 sshd 1111 - - Accepted key for alice\n"+
+			"<38>1 2026-12-14T10:01:05Z host01 sshd 1112 - - Failed password for root\n",
+	))
+	sSyslog, err := Open(syslogPath)
+	if err != nil {
+		t.Fatalf("Open auth.log.1.gz failed: %v", err)
+	}
+	defer sSyslog.Close()
+
+	filesSyslog := sSyslog.Files()
+	if len(filesSyslog) != 1 || !filesSyslog[0].Compressed || filesSyslog[0].Format != parser.FormatSyslog5424 || filesSyslog[0].LineCount != 2 {
+		t.Fatalf("unexpected auth.log.1.gz overview: %+v", filesSyslog)
+	}
+	ctxSyslog, err := sSyslog.GetContext(ContextRequest{File: "auth.log.1.gz", LineNum: 2, Before: 1, After: 0})
+	if err != nil || ctxSyslog.Target == nil || len(ctxSyslog.Records) != 2 {
+		t.Fatalf("auth.log.1.gz GetContext unexpected: %+v, err=%v", ctxSyslog, err)
+	}
+
+	// 3. Apache/Nginx Access Log (access.log.gz)
+	accessPath := writeGzipFile(t, dir, "access.log.gz", []byte(
+		`192.0.2.10 - - [14/Dec/2026:10:02:00 +0000] "GET /health HTTP/1.1" 200 12 "-" "kube-probe/1.28"`+"\n"+
+			`198.51.100.7 - - [14/Dec/2026:10:02:01 +0000] "POST /api/pay HTTP/1.1" 502 0 "-" "curl/8.5"`+"\n",
+	))
+	sAccess, err := Open(accessPath)
+	if err != nil {
+		t.Fatalf("Open access.log.gz failed: %v", err)
+	}
+	defer sAccess.Close()
+
+	filesAccess := sAccess.Files()
+	if len(filesAccess) != 1 || !filesAccess[0].Compressed || filesAccess[0].Format != parser.FormatAccessLog {
+		t.Fatalf("unexpected access.log.gz overview: %+v", filesAccess)
+	}
+	aggStatus, err := sAccess.Aggregate(AggregateRequest{GroupBy: "field:status"})
+	if err != nil || aggStatus.TotalMatched != 2 || len(aggStatus.Buckets) != 2 {
+		t.Fatalf("access.log.gz Aggregate unexpected: %+v, err=%v", aggStatus, err)
+	}
+
+	// 4. CSV (events.csv.gz) & TSV (audit.tsv.gz)
+	csvPath := writeGzipFile(t, dir, "events.csv.gz", []byte(
+		"timestamp,level,service,message,region\n"+
+			"2026-12-14T10:03:00Z,info,api,ok,us-east\n"+
+			"2026-12-14T10:03:05Z,error,billing,timeout,us-west\n",
+	))
+	sCSV, err := Open(csvPath)
+	if err != nil {
+		t.Fatalf("Open events.csv.gz failed: %v", err)
+	}
+	defer sCSV.Close()
+
+	filesCSV := sCSV.Files()
+	if len(filesCSV) != 1 || !filesCSV[0].Compressed || filesCSV[0].Format != parser.FormatCSV || filesCSV[0].LineCount != 2 {
+		t.Fatalf("unexpected events.csv.gz overview: %+v", filesCSV)
+	}
+	entriesCSV := sCSV.Entries()
+	if len(entriesCSV) != 2 || entriesCSV[0].LineNum != 2 || entriesCSV[1].LineNum != 3 {
+		t.Fatalf("expected LineNum [2,3] for events.csv.gz, got %+v", entriesCSV)
+	}
+	rawCSV, err := sCSV.ReadRawLine(entriesCSV[0])
+	if err != nil || !strings.Contains(rawCSV, "us-east") {
+		t.Fatalf("events.csv.gz ReadRawLine unexpected: %q, err=%v", rawCSV, err)
+	}
+	recCSV, err := sCSV.ReadRecord(entriesCSV[1])
+	if err != nil || recCSV.RelPath != "events.csv.gz" || recCSV.LineNum != 3 || recCSV.Record.Fields["region"] != "us-west" {
+		t.Fatalf("events.csv.gz ReadRecord unexpected: %+v, err=%v", recCSV, err)
+	}
+	qCSV, err := sCSV.Query(QueryFilter{FieldEquals: map[string]string{"region": "us-west"}})
+	if err != nil || qCSV.TotalMatches != 1 || qCSV.Records[0].LineNum != 3 {
+		t.Fatalf("events.csv.gz Query unexpected: %+v, err=%v", qCSV, err)
+	}
+	aggRegion, err := sCSV.Aggregate(AggregateRequest{GroupBy: "field:region"})
+	if err != nil || aggRegion.TotalMatched != 2 || len(aggRegion.Buckets) != 2 {
+		t.Fatalf("events.csv.gz Aggregate unexpected: %+v, err=%v", aggRegion, err)
+	}
+
+	tsvPath := writeGzipFile(t, dir, "audit.tsv.gz", []byte(
+		"timestamp\tlevel\tservice\tactor\n"+
+			"2026-12-14T10:04:00Z\twarn\tiam\talice\n",
+	))
+	sTSV, err := Open(tsvPath)
+	if err != nil {
+		t.Fatalf("Open audit.tsv.gz failed: %v", err)
+	}
+	defer sTSV.Close()
+	if filesTSV := sTSV.Files(); len(filesTSV) != 1 || !filesTSV[0].Compressed || filesTSV[0].Format != parser.FormatTSV || sTSV.Entries()[0].LineNum != 2 {
+		t.Fatalf("unexpected audit.tsv.gz overview: %+v", filesTSV)
+	}
+}
+
+func TestGzip_MultiStreamConcatenated(t *testing.T) {
+	dir := t.TempDir()
+	stream1 := []byte(
+		"<38>1 2026-12-14T11:00:00Z node1 app 100 - - first stream line one\n" +
+			"<38>1 2026-12-14T11:00:01Z node1 app 100 - - first stream line two\n",
+	)
+	stream2 := []byte(
+		"<35>1 2026-12-14T11:00:02Z node1 app 101 - - second stream error line\n" +
+			"<38>1 2026-12-14T11:00:03Z node1 app 101 - - second stream recovery\n",
+	)
+	path := writeGzipFile(t, dir, "multi.log.gz", stream1, stream2)
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open multi-stream gzip failed: %v", err)
+	}
+	defer s.Close()
+
+	files := s.Files()
+	if len(files) != 1 || !files[0].Compressed || files[0].LineCount != 4 {
+		t.Fatalf("unexpected multi.log.gz overview: %+v", files)
+	}
+	q1, err := s.Query(QueryFilter{Regex: "first stream"})
+	if err != nil || q1.TotalMatches != 2 {
+		t.Fatalf("expected 2 matches from stream 1, got %+v, err=%v", q1, err)
+	}
+	q2, err := s.Query(QueryFilter{Regex: "second stream"})
+	if err != nil || q2.TotalMatches != 2 {
+		t.Fatalf("expected 2 matches from stream 2, got %+v, err=%v", q2, err)
+	}
+}
+
+func TestGzip_CorruptAndTruncatedSalvage(t *testing.T) {
+	dir := t.TempDir()
+
+	// Case A: Corrupt gzip trailer (CRC32/ISIZE) after valid JSONL content
+	validPath := writeGzipFile(t, dir, "valid_tmp.jsonl.gz", []byte(
+		`{"timestamp":"2026-12-14T12:00:00Z","level":"info","message":"line 1"}`+"\n"+
+			`{"timestamp":"2026-12-14T12:00:01Z","level":"warn","message":"line 2"}`+"\n"+
+			`{"timestamp":"2026-12-14T12:00:02Z","level":"error","message":"line 3"}`+"\n",
+	))
+	rawGz, err := os.ReadFile(validPath)
+	if err != nil {
+		t.Fatalf("read valid_tmp.jsonl.gz: %v", err)
+	}
+	corruptTrailer := append([]byte(nil), rawGz...)
+	corruptTrailer[len(corruptTrailer)-6] ^= 0xff
+	corruptTrailer[len(corruptTrailer)-5] ^= 0xff
+	corruptTrailerPath := filepath.Join(dir, "corrupt_trailer.jsonl.gz")
+	if err := os.WriteFile(corruptTrailerPath, corruptTrailer, 0o644); err != nil {
+		t.Fatalf("write corrupt_trailer.jsonl.gz: %v", err)
+	}
+
+	sTrailer, err := Open(corruptTrailerPath)
+	if err != nil {
+		t.Fatalf("Open corrupt_trailer.jsonl.gz should salvage non-fatally, got: %v", err)
+	}
+	defer sTrailer.Close()
+	filesTrailer := sTrailer.Files()
+	if len(filesTrailer) != 1 || !filesTrailer[0].Compressed || filesTrailer[0].LineCount != 3 || len(filesTrailer[0].Warnings) == 0 {
+		t.Fatalf("expected 3 salvaged lines + warning, got %+v", filesTrailer)
+	}
+
+	// Case B: Truncated multi-line gzip stream (cuts off trailer/tail bytes)
+	var bigPayload bytes.Buffer
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&bigPayload, `{"timestamp":"2026-12-14T12:01:%02dZ","level":"info","message":"salvageable entry %02d with unique text %d"}`+"\n", i%60, i, i*17)
+	}
+	truncSrc := writeGzipFile(t, dir, "trunc_src.jsonl.gz", bigPayload.Bytes())
+	truncRaw, err := os.ReadFile(truncSrc)
+	if err != nil {
+		t.Fatalf("read trunc_src.jsonl.gz: %v", err)
+	}
+	truncPath := filepath.Join(dir, "truncated.jsonl.gz")
+	if err := os.WriteFile(truncPath, truncRaw[:len(truncRaw)-12], 0o644); err != nil {
+		t.Fatalf("write truncated.jsonl.gz: %v", err)
+	}
+
+	sTrunc, err := Open(truncPath)
+	if err != nil {
+		t.Fatalf("Open truncated.jsonl.gz should salvage non-fatally, got: %v", err)
+	}
+	defer sTrunc.Close()
+	filesTrunc := sTrunc.Files()
+	if len(filesTrunc) != 1 || !filesTrunc[0].Compressed || filesTrunc[0].LineCount < 1 || len(filesTrunc[0].Warnings) == 0 {
+		t.Fatalf("expected >=1 salvaged lines + warning on truncated gzip, got %+v", filesTrunc)
+	}
+
+	// Case C: Unrecoverable header after 0x1f 0x8b magic bytes (0 bytes salvaged)
+	badHdrPath := writeBinaryFile(t, dir, "bad_header.log.gz", []byte{0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00, 0xab})
+	sBadHdr, err := Open(badHdrPath)
+	if err != nil {
+		t.Fatalf("Open bad_header.log.gz should be non-fatal, got: %v", err)
+	}
+	defer sBadHdr.Close()
+	filesBad := sBadHdr.Files()
+	if len(filesBad) != 1 || !filesBad[0].Compressed || filesBad[0].LineCount != 0 || len(filesBad[0].Warnings) == 0 {
+		t.Fatalf("expected 0 lines + warning on corrupt header gzip, got %+v", filesBad)
+	}
+}
+
+func TestGzip_DecompressionBombCap(t *testing.T) {
+	orig := maxGzipBytes
+	maxGzipBytes = 4096
+	t.Cleanup(func() { maxGzipBytes = orig })
+
+	var payload bytes.Buffer
+	line := `{"timestamp":"2026-12-14T13:00:00Z","level":"info","service":"bomb","message":"repeated compressible payload padding"}` + "\n"
+	for payload.Len() < 64*1024 {
+		payload.WriteString(line)
+	}
+
+	dir := t.TempDir()
+	bombPath := writeGzipFile(t, dir, "bomb.jsonl.gz", payload.Bytes())
+
+	s, err := Open(bombPath)
+	if err != nil {
+		t.Fatalf("Open bomb.jsonl.gz failed: %v", err)
+	}
+	defer s.Close()
+
+	files := s.Files()
+	if len(files) != 1 || !files[0].Compressed || files[0].LineCount == 0 || files[0].LineCount >= 500 {
+		t.Fatalf("expected capped LineCount in (0, 500), got %+v", files)
+	}
+	if len(files[0].Warnings) == 0 || !strings.Contains(files[0].Warnings[0], "capped") {
+		t.Fatalf("expected decompression cap warning, got %+v", files[0].Warnings)
+	}
+	for _, entry := range s.Entries() {
+		rec, err := s.ReadRecord(entry)
+		if err != nil || rec.Record.Format != parser.FormatJSONL {
+			t.Fatalf("expected complete valid JSONL line after cap trim at line %d, got %+v (err=%v)", entry.LineNum, rec, err)
+		}
+	}
+}
+
+func TestGzip_MixedDirUTCCorrelationAndTempCleanup(t *testing.T) {
+	dir := t.TempDir()
+
+	writeGzipFile(t, dir, "auth.log.1.gz", []byte(
+		"<38>1 2026-05-10T14:30:59Z host01 sshd 2222 - - Failed password for bob from 192.0.2.99\n",
+	))
+	writeTextFile(t, dir, "access.log", []string{
+		`192.0.2.99 - - [10/May/2026:14:31:02 +0000] "POST /api/login HTTP/1.1" 401 256 "-" "curl/8.5.0"`,
+	})
+	evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open mixed dir failed: %v", err)
+	}
+
+	if len(s.tempPaths) != 1 {
+		s.Close()
+		t.Fatalf("expected 1 temp spool path for auth.log.1.gz, got %d (%v)", len(s.tempPaths), s.tempPaths)
+	}
+	spoolPath := s.tempPaths[0]
+	if _, err := os.Stat(spoolPath); err != nil {
+		s.Close()
+		t.Fatalf("expected temp spool file %s to exist while store is open: %v", spoolPath, err)
+	}
+
+	ov := s.Overview()
+	if ov.TotalFiles != 3 {
+		s.Close()
+		t.Fatalf("expected TotalFiles == 3, got %d (%+v)", ov.TotalFiles, ov.Files)
+	}
+	var foundGz bool
+	for _, f := range ov.Files {
+		if f.RelPath == "auth.log.1.gz" {
+			foundGz = true
+			if !f.Compressed {
+				s.Close()
+				t.Fatalf("expected auth.log.1.gz Compressed == true")
+			}
+		}
+	}
+	if !foundGz {
+		s.Close()
+		t.Fatalf("auth.log.1.gz missing from overview files")
+	}
+
+	// Correlate around access.log (14:31:02Z) with +-5s window:
+	// expects auth.log.1.gz (14:30:59Z), Security.evtx DefaultT2 (14:31:00Z), access.log (14:31:02Z).
+	ctxRes, err := s.GetContext(ContextRequest{File: "access.log", LineNum: 1, Window: 5 * time.Second})
+	if err != nil {
+		s.Close()
+		t.Fatalf("GetContext cross-file UTC window failed: %v", err)
+	}
+	if len(ctxRes.Records) != 3 {
+		s.Close()
+		t.Fatalf("expected 3 correlated records across gzip+evtx+access, got %d: %+v", len(ctxRes.Records), ctxRes.Records)
+	}
+	wantOrder := []string{"auth.log.1.gz", "Security.evtx", "access.log"}
+	for i, want := range wantOrder {
+		if ctxRes.Records[i].RelPath != want {
+			s.Close()
+			t.Errorf("correlated[%d].RelPath = %q, want %q", i, ctxRes.Records[i].RelPath, want)
+		}
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Store.Close failed: %v", err)
+	}
+	if _, err := os.Stat(spoolPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp spool file %s to be removed on Close(), stat err=%v", spoolPath, err)
+	}
+}
+
+func TestGzip_BinaryPayloadSkippedWithoutTempLeak(t *testing.T) {
+	dir := t.TempDir()
+	writeJSONLFile(t, dir, "app.jsonl", []map[string]interface{}{
+		{"timestamp": "2026-12-14T14:00:00Z", "level": "info", "message": "healthy"},
+	})
+	binGzPath := writeGzipFile(t, dir, "payload.bin.gz", []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00, 0x00})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open mixed dir with binary gzip failed: %v", err)
+	}
+	defer s.Close()
+
+	files := s.Files()
+	if len(files) != 1 || files[0].RelPath != "app.jsonl" {
+		t.Fatalf("expected only app.jsonl indexed, got %+v", files)
+	}
+	if len(s.tempPaths) != 0 {
+		t.Fatalf("expected 0 retained tempPaths when binary gzip skipped, got %v", s.tempPaths)
+	}
+
+	if _, err := Open(binGzPath); err == nil {
+		t.Fatalf("expected single-file Open on gzipped binary payload to return error")
+	}
+}
+
+func TestGzip_ExactCapBoundaryAndNewlinelessUTF8Trim(t *testing.T) {
+	orig := maxGzipBytes
+	t.Cleanup(func() { maxGzipBytes = orig })
+
+	dir := t.TempDir()
+
+	// 1. Exact cap boundary: uncompressed == maxGzipBytes (no warning) vs maxGzipBytes + 1 (cap warning)
+	exactPayload := []byte(
+		`{"timestamp":"2026-12-14T15:00:00Z","level":"info","message":"line one"}` + "\n" +
+			`{"timestamp":"2026-12-14T15:00:01Z","level":"warn","message":"line two"}` + "\n",
+	)
+	exactPath := writeGzipFile(t, dir, "exact.jsonl.gz", exactPayload)
+	plusOnePath := writeGzipFile(t, dir, "plusone.jsonl.gz", append(append([]byte(nil), exactPayload...), 'x'))
+
+	maxGzipBytes = int64(len(exactPayload))
+
+	sExact, err := Open(exactPath)
+	if err != nil {
+		t.Fatalf("Open exact cap gzip failed: %v", err)
+	}
+	defer sExact.Close()
+	if files := sExact.Files(); len(files) != 1 || files[0].LineCount != 2 || len(files[0].Warnings) != 0 {
+		t.Fatalf("expected 2 lines and 0 warnings at exact cap, got %+v", files)
+	}
+
+	sPlusOne, err := Open(plusOnePath)
+	if err != nil {
+		t.Fatalf("Open maxBytes+1 gzip failed: %v", err)
+	}
+	defer sPlusOne.Close()
+	if files := sPlusOne.Files(); len(files) != 1 || files[0].LineCount != 2 || len(files[0].Warnings) == 0 || !strings.Contains(files[0].Warnings[0], "capped") {
+		t.Fatalf("expected 2 lines + cap warning at maxBytes+1, got %+v", files)
+	}
+
+	// 2. Single newline-less line > maxGzipBytes where a 4-byte UTF-8 rune straddles maxGzipBytes.
+	prefix := "2026-12-14T15:01:00Z INFO msg="
+	// Construct prefix + "😀" (4 bytes) + "trailing" so maxGzipBytes cuts after 2 bytes of "😀".
+	singleLine := append([]byte(prefix), []byte("😀trailing")...)
+	maxGzipBytes = int64(len(prefix) + 2)
+
+	utf8Path := writeGzipFile(t, dir, "single_utf8.log.gz", singleLine)
+	sUTF8, err := Open(utf8Path)
+	if err != nil {
+		t.Fatalf("Open single-line UTF-8 capped gzip failed: %v", err)
+	}
+	defer sUTF8.Close()
+
+	filesUTF8 := sUTF8.Files()
+	if len(filesUTF8) != 1 || filesUTF8[0].LineCount != 1 || len(filesUTF8[0].Warnings) == 0 || !strings.Contains(filesUTF8[0].Warnings[0], "capped") {
+		t.Fatalf("unexpected single-line UTF-8 overview: %+v", filesUTF8)
+	}
+	entries := sUTF8.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	raw, err := sUTF8.ReadRawLine(entries[0])
+	if err != nil {
+		t.Fatalf("ReadRawLine failed: %v", err)
+	}
+	if raw != prefix || !utf8.ValidString(raw) || strings.Contains(raw, "\ufffd") {
+		t.Fatalf("expected incomplete trailing UTF-8 rune trimmed cleanly to %q, got %q", prefix, raw)
+	}
+	rec, err := sUTF8.ReadRecord(entries[0])
+	if err != nil || !utf8.ValidString(rec.RawLine) || strings.Contains(rec.Record.Message, "\ufffd") {
+		t.Fatalf("unexpected ReadRecord UTF-8 result: %+v, err=%v", rec, err)
+	}
+}
+
+func TestGzip_ValidEmptyFile(t *testing.T) {
+	dir := t.TempDir()
+	emptyPath := writeGzipFile(t, dir, "empty.log.gz", []byte{})
+
+	s, err := Open(emptyPath)
+	if err != nil {
+		t.Fatalf("Open valid empty gzip failed: %v", err)
+	}
+	files := s.Files()
+	if len(files) != 1 || !files[0].Compressed || files[0].LineCount != 0 || len(files[0].Warnings) != 0 {
+		s.Close()
+		t.Fatalf("expected Compressed=true, LineCount=0, no warnings; got %+v", files)
+	}
+	if len(s.tempPaths) != 1 {
+		s.Close()
+		t.Fatalf("expected 1 tempPath while store is open, got %d", len(s.tempPaths))
+	}
+	spoolPath := s.tempPaths[0]
+	if err := s.Close(); err != nil {
+		t.Fatalf("Store.Close failed: %v", err)
+	}
+	if _, err := os.Stat(spoolPath); !os.IsNotExist(err) {
+		t.Fatalf("expected empty gzip temp spool %s removed on Close(), stat err=%v", spoolPath, err)
+	}
+}
+
+func TestGzip_ExtensionlessAndTarGz(t *testing.T) {
+	dir := t.TempDir()
+
+	// Extensionless gzipped syslog file (detected via 0x1f 0x8b magic header)
+	extlessPath := writeGzipFile(t, dir, "rotated_syslog", []byte(
+		"<38>1 2026-12-14T16:00:00Z host01 sshd 3333 - - Accepted key for deploy\n",
+	))
+
+	// Valid gzipped .tar.gz archive (512-byte POSIX tar header contains NUL padding -> fast binary skip)
+	tarHeader := make([]byte, 512)
+	copy(tarHeader[0:], "app.log")
+	copy(tarHeader[257:], "ustar")
+	writeGzipFile(t, dir, "bundle.tar.gz", tarHeader)
+
+	sSingle, err := Open(extlessPath)
+	if err != nil {
+		t.Fatalf("Open extensionless gzip failed: %v", err)
+	}
+	defer sSingle.Close()
+	if files := sSingle.Files(); len(files) != 1 || !files[0].Compressed || files[0].Format != parser.FormatSyslog5424 {
+		t.Fatalf("unexpected extensionless gzip overview: %+v", files)
+	}
+
+	sDir, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open mixed dir with extensionless gzip + .tar.gz failed: %v", err)
+	}
+	defer sDir.Close()
+	files := sDir.Files()
+	if len(files) != 1 || files[0].RelPath != "rotated_syslog" || !files[0].Compressed {
+		t.Fatalf("expected only rotated_syslog indexed and bundle.tar.gz skipped, got %+v", files)
+	}
+	if len(sDir.tempPaths) != 1 {
+		t.Fatalf("expected only 1 temp spool path (for rotated_syslog), got %v", sDir.tempPaths)
+	}
+}
+
+func TestGzip_OpenErrorCleansUpEarlierTempFiles(t *testing.T) {
+	customTmp := t.TempDir()
+	t.Setenv("TMPDIR", customTmp)
+	t.Setenv("TMP", customTmp)
+	t.Setenv("TEMP", customTmp)
+
+	dir := t.TempDir()
+	gzPath := writeGzipFile(t, dir, "a.log.gz", []byte(
+		"<38>1 2026-12-14T17:00:00Z host01 app 100 - - first gzipped log\n",
+	))
+	gzInfo, err := os.Stat(gzPath)
+	if err != nil {
+		t.Fatalf("stat a.log.gz: %v", err)
+	}
+
+	// 1. Single-file error path (gzipped binary payload) leaves zero temp files in TMPDIR.
+	binGzPath := writeGzipFile(t, dir, "binary.bin.gz", []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01})
+	if _, err := Open(binGzPath); err == nil {
+		t.Fatalf("expected Open on gzipped binary file to fail")
+	}
+	if entries, err := os.ReadDir(customTmp); err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty TMPDIR after binary gzip failure, got %d entries (err=%v)", len(entries), err)
+	}
+
+	// 2. Multi-file indexing error after an earlier .gz file was already spooled:
+	// verify Store.Close() (called by Open on indexFile error) removes all earlier tempPaths.
+	s := &Store{
+		entries:    []CompactEntry{},
+		samples:    []LogRecord{},
+		modTimes:   []time.Time{},
+		isEVTX:     []bool{},
+		csvConfigs: []csvFileConfig{},
+	}
+	rnd := rand.New(rand.NewSource(42))
+	totalLines := 0
+
+	if err := s.indexFile(discoveredFile{
+		path:    gzPath,
+		relPath: "a.log.gz",
+		info:    gzInfo,
+		isGzip:  true,
+	}, true, StoreOptions{MaxSamples: 100}, rnd, 25, 75, &totalLines); err != nil {
+		t.Fatalf("indexFile a.log.gz failed: %v", err)
+	}
+	if entries, err := os.ReadDir(customTmp); err != nil || len(entries) != 1 {
+		_ = s.Close()
+		t.Fatalf("expected 1 temp spool file in TMPDIR while open, got %d (err=%v)", len(entries), err)
+	}
+
+	missingErr := s.indexFile(discoveredFile{
+		path:    filepath.Join(dir, "z_missing.log"),
+		relPath: "z_missing.log",
+		info:    gzInfo,
+	}, true, StoreOptions{MaxSamples: 100}, rnd, 25, 75, &totalLines)
+	if missingErr == nil {
+		_ = s.Close()
+		t.Fatalf("expected indexFile on missing file to fail")
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Store.Close failed: %v", err)
+	}
+	if entries, err := os.ReadDir(customTmp); err != nil || len(entries) != 0 {
+		t.Fatalf("expected all spooled temp files cleaned up after indexFile error + Close(), got %d in %s (err=%v)", len(entries), customTmp, err)
 	}
 }
