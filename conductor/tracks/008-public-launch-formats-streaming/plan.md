@@ -16,11 +16,11 @@ This plan breaks Track 008 (Public-Launch Formats, Configurable TUI Streaming & 
 ---
 
 ## Checkpoint 2: Transparent Gzip (`.gz`) Log Ingestion & Decompression Safety (`internal/store`)
-- [ ] Add gzip magic-header (`0x1f 0x8b`) detection in `internal/store` before `isBinaryFile` so single `.gz` files and mixed directories containing `.log.gz` / `.jsonl.gz` / `.csv.gz` are ingested transparently via stdlib `compress/gzip` (`Multistream(true)`).
-- [ ] Implement bounded decompression-bomb protection (per-file uncompressed cap) and corrupt/truncated gzip partial-line salvage with non-fatal `FileOverview.Warnings`.
-- [ ] Ensure `ReadRawLine`, `ReadRecord`, `Query`, `Aggregate`, and `GetContext` work seamlessly on `.gz` files with `[file.gz:line]` citations and cross-file UTC correlation.
-- [ ] Add unit & integration tests in `internal/store/store_test.go` covering `.jsonl.gz`, `.log.gz` (syslog), `.csv.gz`, multi-stream gzip, truncated/corrupt `.gz` salvage, decompression limit enforcement, and mixed-directory correlation.
-- [ ] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -v -count=1 ./internal/store/... && CGO_ENABLED=0 go test -count=1 ./...`
+- [x] Add gzip magic-header (`0x1f 0x8b`) detection in `internal/store` before `isBinaryFile` so single `.gz` files and mixed directories containing `.log.gz` / `.jsonl.gz` / `.csv.gz` are ingested transparently via stdlib `compress/gzip` (`Multistream(true)`).
+- [x] Implement bounded decompression-bomb protection (per-file uncompressed cap) and corrupt/truncated gzip partial-line salvage with non-fatal `FileOverview.Warnings`.
+- [x] Ensure `ReadRawLine`, `ReadRecord`, `Query`, `Aggregate`, and `GetContext` work seamlessly on `.gz` files with `[file.gz:line]` citations and cross-file UTC correlation.
+- [x] Add unit & integration tests in `internal/store/store_test.go` covering `.jsonl.gz`, `.log.gz` (syslog), `.csv.gz`, multi-stream gzip, truncated/corrupt `.gz` salvage, decompression limit enforcement, and mixed-directory correlation.
+- [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -v -count=1 ./internal/store/... && CGO_ENABLED=0 go test -count=1 ./...`
 
 ---
 

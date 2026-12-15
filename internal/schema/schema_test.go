@@ -1,6 +1,8 @@
 package schema
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -679,5 +681,52 @@ func TestProfileStore_AccessLogAndCSVTSVMixed(t *testing.T) {
 	}
 	if _, ok := findField(report.DynamicFields, "actor"); !ok {
 		t.Errorf("expected dynamic field 'actor' from TSV")
+	}
+}
+
+func TestProfileStore_GzipMixedWithEVTXAndAccessLog(t *testing.T) {
+	dir := t.TempDir()
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	_, err := gz.Write([]byte(
+		"<38>1 2026-05-10T14:30:59Z host01 sshd 2222 - - Failed password for alice from 192.0.2.5\n" +
+			"<38>1 2026-05-10T14:31:01Z host01 sshd 2222 - - Accepted publickey for deploy from 192.0.2.6\n",
+	))
+	if err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "auth.log.1.gz"), gzBuf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write auth.log.1.gz: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "access.log"), []byte(
+		"192.0.2.10 - - [10/May/2026:14:31:02 +0000] \"GET /api/health HTTP/1.1\" 200 64 \"-\" \"curl/8.5.0\"\n",
+	), 0o644); err != nil {
+		t.Fatalf("write access.log: %v", err)
+	}
+	evtxtest.WriteSampleEVTX(t, dir, "Security.evtx")
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer st.Close()
+
+	report := ProfileStore(st)
+	if report.TotalLines != 6 || report.SampledLines != 6 {
+		t.Fatalf("unexpected counts: total=%d sampled=%d", report.TotalLines, report.SampledLines)
+	}
+	if report.Formats[parser.FormatSyslog5424] != 1 || report.Formats[parser.FormatAccessLog] != 1 || report.Formats[parser.FormatEVTX] != 1 {
+		t.Fatalf("unexpected Formats: %+v", report.Formats)
+	}
+	if _, ok := findField(report.DynamicFields, "status"); !ok {
+		t.Errorf("expected dynamic field 'status' from access.log")
+	}
+	if _, ok := findField(report.DynamicFields, "event_id"); !ok {
+		t.Errorf("expected dynamic field 'event_id' from Security.evtx")
 	}
 }
