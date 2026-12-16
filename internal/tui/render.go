@@ -34,8 +34,12 @@ func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {
 	case "/schema":
 		m.entries = append(m.entries, transcriptEntry{System: formatSchema(m.opts.Schema, m.styles)})
 	case "/model":
+		streamStatus := "off"
+		if m.opts.Stream {
+			streamStatus = "on"
+		}
 		m.entries = append(m.entries, transcriptEntry{
-			System: fmt.Sprintf("BaseURL: %s | Model: %s | ContextWindow: %d", m.opts.BaseURL, m.opts.ModelName, m.opts.ContextWindow),
+			System: fmt.Sprintf("BaseURL: %s | Model: %s | ContextWindow: %d | stream: %s", m.opts.BaseURL, m.opts.ModelName, m.opts.ContextWindow, streamStatus),
 		})
 	case "/version":
 		info := m.opts.BuildInfo
@@ -63,8 +67,59 @@ func (m *Model) handleSlashCommand(raw string) (tea.Model, tea.Cmd) {
 		m.entries = append(m.entries, transcriptEntry{Error: fmt.Sprintf("unknown command: %s", parts[0])})
 	}
 	m.autoScroll = true
+	m.invalidateEntriesCache()
 	m.refreshViewport()
 	return m, nil
+}
+
+func (m *Model) invalidateEntriesCache() {
+	m.cachedEntriesValid = false
+}
+
+func (m *Model) renderEntriesPrefix(wrapW int) string {
+	if m.cachedEntriesValid && m.cachedEntriesWrapW == wrapW && m.cachedEntriesExpanded == m.showToolsExpanded {
+		return m.cachedEntriesRendered
+	}
+	var sb strings.Builder
+	for _, e := range m.entries {
+		if e.User != "" {
+			sb.WriteString(m.styles.UserHeader.Render("You") + "\n")
+			sb.WriteString(lipgloss.NewStyle().Width(wrapW).Render(e.User) + "\n\n")
+		}
+		if e.Assistant != "" {
+			sb.WriteString(m.styles.AssistantHeader.Render("Dendro") + "\n")
+			sb.WriteString(RenderMarkdown(e.Assistant, wrapW, m.styles))
+			if len(e.ToolTrace) > 0 {
+				if m.showToolsExpanded {
+					for i, tc := range e.ToolTrace {
+						status := m.styles.ToolStatusOK.Render("ok")
+						if tc.IsError {
+							status = m.styles.ToolStatusErr.Render("error")
+						}
+						card := fmt.Sprintf("Tool %d: %s (%s)\nArgs: %s", i+1, m.styles.ToolName.Render(tc.Name), status, tc.Arguments)
+						sb.WriteString(m.styles.ToolCard.Width(wrapW).Render(card) + "\n")
+					}
+				} else {
+					summary := fmt.Sprintf("Tool Calls: %d — press Ctrl+T to expand", len(e.ToolTrace))
+					sb.WriteString(m.styles.Muted.Render(summary) + "\n")
+				}
+			}
+			sb.WriteString("\n")
+		}
+		if e.System != "" {
+			sb.WriteString(m.styles.SystemHeader.Render("System") + "\n")
+			sb.WriteString(lipgloss.NewStyle().Width(wrapW).Render(e.System) + "\n\n")
+		}
+		if e.Error != "" {
+			sb.WriteString(m.styles.ErrorHeader.Render("Error") + "\n")
+			sb.WriteString(m.styles.ErrorBody.Width(wrapW).Render(e.Error) + "\n\n")
+		}
+	}
+	m.cachedEntriesRendered = sb.String()
+	m.cachedEntriesValid = true
+	m.cachedEntriesWrapW = wrapW
+	m.cachedEntriesExpanded = m.showToolsExpanded
+	return m.cachedEntriesRendered
 }
 
 func (m *Model) performExport(rawArgs string) {
@@ -177,42 +232,14 @@ func (m *Model) refreshViewport() {
 		wrapW = max(1, m.viewport.Width)
 	}
 	var sb strings.Builder
-	for _, e := range m.entries {
-		if e.User != "" {
-			sb.WriteString(m.styles.UserHeader.Render("You") + "\n")
-			sb.WriteString(lipgloss.NewStyle().Width(wrapW).Render(e.User) + "\n\n")
-		}
-		if e.Assistant != "" {
-			sb.WriteString(m.styles.AssistantHeader.Render("Dendro") + "\n")
-			sb.WriteString(RenderMarkdown(e.Assistant, wrapW, m.styles))
-			if len(e.ToolTrace) > 0 {
-				if m.showToolsExpanded {
-					for i, tc := range e.ToolTrace {
-						status := m.styles.ToolStatusOK.Render("ok")
-						if tc.IsError {
-							status = m.styles.ToolStatusErr.Render("error")
-						}
-						card := fmt.Sprintf("Tool %d: %s (%s)\nArgs: %s", i+1, m.styles.ToolName.Render(tc.Name), status, tc.Arguments)
-						sb.WriteString(m.styles.ToolCard.Width(wrapW).Render(card) + "\n")
-					}
-				} else {
-					summary := fmt.Sprintf("Tool Calls: %d — press Ctrl+T to expand", len(e.ToolTrace))
-					sb.WriteString(m.styles.Muted.Render(summary) + "\n")
-				}
-			}
-			sb.WriteString("\n")
-		}
-		if e.System != "" {
-			sb.WriteString(m.styles.SystemHeader.Render("System") + "\n")
-			sb.WriteString(lipgloss.NewStyle().Width(wrapW).Render(e.System) + "\n\n")
-		}
-		if e.Error != "" {
-			sb.WriteString(m.styles.ErrorHeader.Render("Error") + "\n")
-			sb.WriteString(m.styles.ErrorBody.Width(wrapW).Render(e.Error) + "\n\n")
-		}
-	}
+	sb.WriteString(m.renderEntriesPrefix(wrapW))
 
 	if m.busy {
+		if strings.TrimSpace(m.streamingBuf.String()) != "" {
+			sb.WriteString(m.styles.AssistantHeader.Render("Dendro") + "\n")
+			sb.WriteString(RenderMarkdown(m.streamingBuf.String(), wrapW, m.styles))
+			sb.WriteString("\n")
+		}
 		elapsed := time.Since(m.turnStart).Truncate(100 * time.Millisecond)
 		sb.WriteString(fmt.Sprintf("%s Investigating logs (%s)...\n", m.spinner.View(), elapsed))
 		for _, line := range m.liveEvents {

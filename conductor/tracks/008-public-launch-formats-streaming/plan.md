@@ -25,11 +25,11 @@ This plan breaks Track 008 (Public-Launch Formats, Configurable TUI Streaming & 
 ---
 
 ## Checkpoint 3: Configurable Token-by-Token LLM Streaming (`internal/config`, `internal/llm`, `internal/agent`, `internal/tui`, `internal/cli`)
-- [ ] Add `Stream bool` (default `true`) to `config.Config`, `--stream` / `--no-stream` CLI flags, `DENDRO_STREAM` env var, and `.dendro.json` `"stream"` override in `internal/config/config.go` + tests.
-- [ ] Implement `ChatCompletionStream` in `internal/llm/client.go` parsing OpenAI-compatible SSE (`text/event-stream`) `delta.content` and incremental `delta.tool_calls` chunks, with graceful non-SSE `application/json` fallback and `ctx` cancellation; add mock SSE `httptest.Server` tests in `internal/llm/client_test.go`.
-- [ ] Add `EventTokenDelta` and `AgentOptions.Stream` in `internal/agent/agent.go` so `Agent.Ask` streams content tokens via `OnEvent` while preserving tool calls, compaction, and context-overflow retry; add tests in `internal/agent/agent_test.go`.
-- [ ] Update `internal/tui/model.go` & `render.go` to render live streaming assistant tokens smoothly in the viewport (with smart auto-scroll and clean `Ctrl+C` cancel) and display streaming status in `/model`; wire `cfg.Stream` in `internal/cli/cli.go`; add headless streaming TUI tests in `internal/tui/tui_test.go`.
-- [ ] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -v -count=1 ./internal/config/... ./internal/llm/... ./internal/agent/... ./internal/tui/... ./internal/cli/...`
+- [x] Add `Stream bool` (default `true`) to `config.Config`, `--stream` / `--no-stream` CLI flags, `DENDRO_STREAM` env var, and `.dendro.json` `"stream"` override in `internal/config/config.go` + tests.
+- [x] Implement `ChatCompletionStream` in `internal/llm/client.go` parsing OpenAI-compatible SSE (`text/event-stream`) `delta.content` and incremental `delta.tool_calls` chunks, with graceful non-SSE `application/json` fallback and `ctx` cancellation; add mock SSE `httptest.Server` tests in `internal/llm/client_test.go`.
+- [x] Add `EventTokenDelta` and `AgentOptions.Stream` in `internal/agent/agent.go` so `Agent.Ask` streams content tokens via `OnEvent` while preserving tool calls, compaction, and context-overflow retry; add tests in `internal/agent/agent_test.go`.
+- [x] Update `internal/tui/model.go` & `render.go` to render live streaming assistant tokens smoothly in the viewport (with smart auto-scroll and clean `Ctrl+C` cancel) and display streaming status in `/model`; wire `cfg.Stream` in `internal/cli/cli.go`; add headless streaming TUI tests in `internal/tui/tui_test.go`.
+- [x] **Verification**: `test -z "$(gofmt -s -l .)" && go vet ./... && CGO_ENABLED=0 go test -v -count=1 ./internal/config/... ./internal/llm/... ./internal/agent/... ./internal/tui/... ./internal/cli/...`
 
 ---
 

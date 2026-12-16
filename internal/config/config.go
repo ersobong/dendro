@@ -23,6 +23,7 @@ const (
 	DefaultContextWindow = 65536
 	SmallContextWindow   = 8192
 	MinContextWindow     = 1024
+	DefaultStream        = true
 )
 
 // Config holds resolved runtime and LLM provider configuration values.
@@ -35,6 +36,7 @@ type Config struct {
 	NoLLM               bool
 	JSONOutput          bool
 	Plain               bool
+	Stream              bool
 	ConfigPath          string
 	ContextWindow       int
 	ContextWindowSource string
@@ -55,6 +57,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("no_llm", c.NoLLM),
 		slog.Bool("json_output", c.JSONOutput),
 		slog.Bool("plain", c.Plain),
+		slog.Bool("stream", c.Stream),
 		slog.String("config_path", c.ConfigPath),
 		slog.Int("context_window", c.ContextWindow),
 	)
@@ -67,8 +70,8 @@ func (c Config) String() string {
 		redacted = "[REDACTED]"
 	}
 	return fmt.Sprintf(
-		"BaseURL=%s Model=%s APIKey=%s Timeout=%s MaxTurns=%d NoLLM=%t JSONOutput=%t Plain=%t ConfigPath=%s ContextWindow=%d",
-		c.BaseURL, c.Model, redacted, c.Timeout, c.MaxTurns, c.NoLLM, c.JSONOutput, c.Plain, c.ConfigPath, c.ContextWindow,
+		"BaseURL=%s Model=%s APIKey=%s Timeout=%s MaxTurns=%d NoLLM=%t JSONOutput=%t Plain=%t Stream=%t ConfigPath=%s ContextWindow=%d",
+		c.BaseURL, c.Model, redacted, c.Timeout, c.MaxTurns, c.NoLLM, c.JSONOutput, c.Plain, c.Stream, c.ConfigPath, c.ContextWindow,
 	)
 }
 
@@ -82,6 +85,7 @@ type FlagOverrides struct {
 	NoLLM         bool
 	JSONOutput    bool
 	Plain         bool
+	Stream        *bool
 	ConfigPath    string
 	ContextWindow int
 }
@@ -96,6 +100,23 @@ func BindFlags(fs *flag.FlagSet, opts *FlagOverrides) {
 	fs.BoolVar(&opts.NoLLM, "no-llm", false, "Disable LLM usage for deterministic-only inspection")
 	fs.BoolVar(&opts.JSONOutput, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&opts.Plain, "plain", false, "Force plain-text REPL instead of TUI for chat")
+	fs.BoolFunc("stream", "Enable token-by-token streaming in interactive TUI chat (default true)", func(s string) error {
+		v, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		opts.Stream = &v
+		return nil
+	})
+	fs.BoolFunc("no-stream", "Disable token-by-token streaming in interactive TUI chat", func(s string) error {
+		v, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		inv := !v
+		opts.Stream = &inv
+		return nil
+	})
 	fs.StringVar(&opts.ConfigPath, "config", "", "Path to explicit JSON configuration file")
 	fs.IntVar(&opts.ContextWindow, "context-window", 0, "Maximum context window in tokens (0 = auto-detect)")
 }
@@ -155,6 +176,25 @@ func parsePositiveIntEnvFirst(keys ...string) (int, bool, error) {
 	return 0, false, nil
 }
 
+func parseBoolEnv(key string) (bool, bool, error) {
+	val, ok := os.LookupEnv(key)
+	if !ok {
+		return false, false, nil
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return false, false, nil
+	}
+	switch strings.ToLower(trimmed) {
+	case "true", "1":
+		return true, true, nil
+	case "false", "0":
+		return false, true, nil
+	default:
+		return false, false, fmt.Errorf("invalid %s=%q: must be true, false, 1, or 0", key, val)
+	}
+}
+
 // LoadFromDir loads configuration using workDir for local .dendro.json discovery.
 // Precedence: built-in defaults -> config file -> env vars -> CLI flags.
 func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
@@ -164,6 +204,7 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 		APIKey:   DefaultAPIKey,
 		Timeout:  DefaultTimeout,
 		MaxTurns: DefaultMaxTurns,
+		Stream:   DefaultStream,
 	}
 
 	explicitPath := strings.TrimSpace(opts.ConfigPath)
@@ -193,6 +234,7 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 			TimeoutSeconds int    `json:"timeout_seconds"`
 			MaxTurns       int    `json:"max_turns"`
 			ContextWindow  int    `json:"context_window"`
+			Stream         *bool  `json:"stream"`
 		}
 		var jc jsonCfg
 		if err := json.Unmarshal(data, &jc); err != nil {
@@ -227,6 +269,9 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 			cfg.ContextWindow = jc.ContextWindow
 			cfg.ContextWindowSource = "config_file"
 		}
+		if jc.Stream != nil {
+			cfg.Stream = *jc.Stream
+		}
 		cfg.ConfigPath = p
 		break
 	}
@@ -259,6 +304,11 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 		}
 		cfg.ContextWindow = cw
 		cfg.ContextWindowSource = "env"
+	}
+	if streamVal, ok, err := parseBoolEnv("DENDRO_STREAM"); err != nil {
+		return Config{}, err
+	} else if ok {
+		cfg.Stream = streamVal
 	}
 
 	// CLI flag overrides.
@@ -300,6 +350,9 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	}
 	if opts.Plain {
 		cfg.Plain = true
+	}
+	if opts.Stream != nil {
+		cfg.Stream = *opts.Stream
 	}
 
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")

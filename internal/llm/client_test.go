@@ -644,3 +644,339 @@ func TestDetectContextWindowEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestChatCompletionStream(t *testing.T) {
+	t.Run("streamed_content_deltas_and_usage", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" {
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			if auth := r.Header.Get("Authorization"); auth != "Bearer stream-key" {
+				t.Fatalf("unexpected auth header %q", auth)
+			}
+			if accept := r.Header.Get("Accept"); !strings.Contains(accept, "text/event-stream") {
+				t.Fatalf("expected Accept header to include text/event-stream, got %q", accept)
+			}
+			var req ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode request: %v", err)
+			}
+			if !req.Stream {
+				t.Fatalf("expected req.Stream=true")
+			}
+
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				": keep-alive comment\n\n",
+				"event: message\n",
+				"data: {\"id\":\"chat-s1\",\"model\":\"stream-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Auth\"}}]}\n\n",
+				"data: {\"id\":\"chat-s1\",\"model\":\"stream-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \"}}]}\n\n",
+				"data: {\"id\":\"chat-s1\",\"model\":\"stream-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"failed [auth.log:2].\"},\"finish_reason\":\"stop\"}]}\n\n",
+				"data: {\"id\":\"chat-s1\",\"model\":\"stream-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n",
+				"data: [DONE]\n\n",
+			}
+			for _, c := range chunks {
+				fmt.Fprint(w, c)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{APIKey: "stream-key", Model: "stream-model"})
+		var deltas []string
+		resp, err := client.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Check auth"}},
+		}, func(delta string) {
+			deltas = append(deltas, delta)
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletionStream failed: %v", err)
+		}
+		if len(deltas) != 3 || deltas[0] != "Auth" || deltas[1] != " " || deltas[2] != "failed [auth.log:2]." {
+			t.Fatalf("unexpected deltas: %#v", deltas)
+		}
+		if resp.ID != "chat-s1" || resp.Model != "stream-model" {
+			t.Fatalf("unexpected id/model: %q / %q", resp.ID, resp.Model)
+		}
+		if len(resp.Choices) != 1 {
+			t.Fatalf("expected 1 choice, got %d", len(resp.Choices))
+		}
+		ch := resp.Choices[0]
+		if ch.Message.Role != "assistant" || ch.Message.Content != "Auth failed [auth.log:2]." || ch.FinishReason != "stop" {
+			t.Fatalf("unexpected choice: %+v", ch)
+		}
+		if resp.Usage.PromptTokens != 12 || resp.Usage.CompletionTokens != 4 || resp.Usage.TotalTokens != 16 {
+			t.Fatalf("unexpected usage: %+v", resp.Usage)
+		}
+	})
+
+	t.Run("streamed_incremental_tool_calls", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunks := []string{
+				"data: {\"id\":\"chat-tc\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"query_logs\",\"arguments\":\"{\\\"severities\\\":\"}}]}}]}\n\n",
+				"data: {\"id\":\"chat-tc\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"get_log_\",\"arguments\":\"{\"}}]}}]}\n\n",
+				"data: {\"id\":\"chat-tc\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"[\\\"ERROR\\\"]}\"}}]}}]}\n\n",
+				"data: {\"id\":\"chat-tc\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"overview\",\"arguments\":\"}\"}}]}}]}\n\n",
+				"data: {\"id\":\"chat-tc\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+				"data: [DONE]\n\n",
+			}
+			for _, c := range chunks {
+				fmt.Fprint(w, c)
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{Model: "m1"})
+		var deltas []string
+		resp, err := client.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Inspect errors"}},
+		}, func(delta string) {
+			deltas = append(deltas, delta)
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletionStream failed: %v", err)
+		}
+		if len(deltas) != 0 {
+			t.Fatalf("expected no content deltas for pure tool call, got %#v", deltas)
+		}
+		if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "tool_calls" {
+			t.Fatalf("unexpected choice: %+v", resp.Choices)
+		}
+		tcs := resp.Choices[0].Message.ToolCalls
+		if len(tcs) != 2 {
+			t.Fatalf("expected 2 tool calls, got %+v", tcs)
+		}
+		if tcs[0].ID != "call_1" || tcs[0].Type != "function" || tcs[0].Function.Name != "query_logs" || tcs[0].Function.Arguments != `{"severities":["ERROR"]}` {
+			t.Fatalf("unexpected tool call 0: %+v", tcs[0])
+		}
+		if tcs[1].ID != "call_2" || tcs[1].Type != "function" || tcs[1].Function.Name != "get_log_overview" || tcs[1].Function.Arguments != `{}` {
+			t.Fatalf("unexpected tool call 1: %+v", tcs[1])
+		}
+	})
+
+	t.Run("non_sse_json_fallback", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"chat-json","model":"m1","choices":[{"index":0,"message":{"role":"assistant","content":"Non-stream fallback [app.log:1]."},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{Model: "m1"})
+		var deltas []string
+		resp, err := client.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, func(delta string) {
+			deltas = append(deltas, delta)
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletionStream fallback failed: %v", err)
+		}
+		if len(deltas) != 1 || deltas[0] != "Non-stream fallback [app.log:1]." {
+			t.Fatalf("expected 1 delta with fallback content, got %#v", deltas)
+		}
+		if len(resp.Choices) != 1 || resp.Choices[0].Message.Content != "Non-stream fallback [app.log:1]." || resp.Usage.TotalTokens != 8 {
+			t.Fatalf("unexpected fallback response: %+v", resp)
+		}
+	})
+
+	t.Run("context_cancellation_mid_stream", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		firstSent := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, "data: {\"id\":\"chat-cancel\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part1 \"}}]}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			close(firstSent)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{Model: "m1"})
+		var deltas []string
+		_, err := client.ChatCompletionStream(ctx, ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Stream and cancel"}},
+		}, func(delta string) {
+			deltas = append(deltas, delta)
+			<-firstSent
+			cancel()
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %T: %v", err, err)
+		}
+		if len(deltas) != 1 || deltas[0] != "part1 " {
+			t.Fatalf("expected first delta before cancel, got %#v", deltas)
+		}
+	})
+
+	t.Run("http_400_context_length_exceeded", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":400,"message":"request (12000 tokens) exceeds the available context size (8192 tokens)","type":"exceed_context_size_error","n_prompt_tokens":12000,"n_ctx":8192}}`)
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{Model: "granite4.2:8b"})
+		_, err := client.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		var ctxErr *ContextLengthExceededError
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected *ContextLengthExceededError, got %T: %v", err, err)
+		}
+		if ctxErr.PromptTokens != 12000 || ctxErr.ContextWindow != 8192 {
+			t.Fatalf("unexpected ContextLengthExceededError fields: %+v", ctxErr)
+		}
+	})
+
+	t.Run("eof_without_done_or_trailing_newline", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"eof-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"eof-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"EOF\"},\"finish_reason\":\"stop\"}]}")
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{Model: "m1"})
+		var deltas []string
+		resp, err := client.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, func(delta string) {
+			deltas = append(deltas, delta)
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletionStream EOF failed: %v", err)
+		}
+		if len(deltas) != 2 || resp.Choices[0].Message.Content != "Hello EOF" || resp.Choices[0].FinishReason != "stop" {
+			t.Fatalf("unexpected EOF response: deltas=%#v resp=%+v", deltas, resp)
+		}
+	})
+
+	t.Run("sse_error_chunk_and_midstream_context_length_exceeded", func(t *testing.T) {
+		// Generic SSE error chunk
+		srvGeneric := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n")
+		}))
+		defer srvGeneric.Close()
+
+		clientGeneric := newTestClient(srvGeneric.URL, config.Config{Model: "m1"})
+		_, err := clientGeneric.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "upstream overloaded") {
+			t.Fatalf("expected generic stream error, got %v", err)
+		}
+
+		// Mid-stream ContextLengthExceededError on HTTP 200 SSE
+		srvCtx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"error\":{\"code\":400,\"message\":\"request (9500 tokens) exceeds the available context size (8192 tokens)\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9500,\"n_ctx\":8192}}\n\n")
+		}))
+		defer srvCtx.Close()
+
+		clientCtx := newTestClient(srvCtx.URL, config.Config{Model: "m1"})
+		_, err = clientCtx.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		var ctxErr *ContextLengthExceededError
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected *ContextLengthExceededError from mid-stream SSE error, got %T: %v", err, err)
+		}
+		if ctxErr.PromptTokens != 9500 || ctxErr.ContextWindow != 8192 {
+			t.Fatalf("unexpected mid-stream ContextLengthExceededError: %+v", ctxErr)
+		}
+	})
+
+	t.Run("max_response_bytes_cap_with_sniffer_whitespace", func(t *testing.T) {
+		// Leading whitespace + JSON exceeding 10 MiB combined must fail via sniffer accounting.
+		srvJSONOver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(strings.Repeat(" ", 1024)))
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("a", maxResponseBytes) + `"}}]}`))
+		}))
+		defer srvJSONOver.Close()
+
+		c1 := newTestClient(srvJSONOver.URL, config.Config{Model: "m1"})
+		_, err := c1.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 10 MiB limit") {
+			t.Fatalf("expected 10 MiB limit error for sniffer JSON path, got %v", err)
+		}
+
+		// Pure whitespace exceeding 10 MiB in sniffer must also fail cleanly.
+		srvWSOver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			chunk := []byte(strings.Repeat(" ", 64*1024))
+			for written := 0; written <= maxResponseBytes; written += len(chunk) {
+				_, _ = w.Write(chunk)
+			}
+		}))
+		defer srvWSOver.Close()
+
+		c2 := newTestClient(srvWSOver.URL, config.Config{Model: "m1"})
+		_, err = c2.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 10 MiB limit") {
+			t.Fatalf("expected 10 MiB limit error for sniffer whitespace path, got %v", err)
+		}
+	})
+
+	t.Run("missing_and_negative_tool_call_index_and_empty_type", func(t *testing.T) {
+		// Missing index falls back to slice position; empty type defaults to "function".
+		srvMissing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"tc-miss\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"c0\",\"function\":{\"name\":\"get_log_overview\",\"arguments\":\"{}\"}},{\"id\":\"c1\",\"function\":{\"name\":\"query_logs\",\"arguments\":\"{\\\"limit\\\":5}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srvMissing.Close()
+
+		cMissing := newTestClient(srvMissing.URL, config.Config{Model: "m1"})
+		resp, err := cMissing.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Run tools"}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("ChatCompletionStream missing index failed: %v", err)
+		}
+		tcs := resp.Choices[0].Message.ToolCalls
+		if len(tcs) != 2 {
+			t.Fatalf("expected 2 tool calls, got %+v", tcs)
+		}
+		if tcs[0].ID != "c0" || tcs[0].Type != "function" || tcs[0].Function.Name != "get_log_overview" {
+			t.Fatalf("unexpected tool call 0: %+v", tcs[0])
+		}
+		if tcs[1].ID != "c1" || tcs[1].Type != "function" || tcs[1].Function.Name != "query_logs" {
+			t.Fatalf("unexpected tool call 1: %+v", tcs[1])
+		}
+
+		// Negative index returns explicit error.
+		srvNeg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"tc-neg\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c_bad\",\"function\":{\"name\":\"query_logs\",\"arguments\":\"{}\"}}]}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srvNeg.Close()
+
+		cNeg := newTestClient(srvNeg.URL, config.Config{Model: "m1"})
+		_, err = cNeg.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Bad index"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "invalid SSE tool_call index: -1") {
+			t.Fatalf("expected invalid SSE tool_call index error, got %v", err)
+		}
+	})
+}
