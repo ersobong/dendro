@@ -34,9 +34,9 @@ This plan breaks Track 008 (Public-Launch Formats, Configurable TUI Streaming & 
 ---
 
 ## Checkpoint 4: GitHub Community Standards, TUI Demo Visual & Documentation (`CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/*`, `docs/assets/*`, `README.md`, `conductor/*`)
-- [ ] Add `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1) at repository root.
-- [ ] Add `.github/ISSUE_TEMPLATE/bug_report.yml` and `.github/ISSUE_TEMPLATE/feature_request.yml` (valid GitHub Issue Forms YAML, keeping `config.yml` security advisory redirect intact).
-- [ ] Create a crisp, reproducible TUI demo visual at `docs/assets/dendro-chat-tui.svg` and embed it near the top of `README.md`.
-- [ ] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document Apache/Nginx access logs, CSV/TSV, transparent `.gz` ingestion, configurable `--stream`/`--no-stream` TUI streaming, and community docs.
-- [ ] Check off all Track 008 items in `plan.md` and mark `008-public-launch-formats-streaming` completed (`[x]`) in `conductor/tracks.md`.
-- [ ] **Verification**: Validate all `.github/ISSUE_TEMPLATE/*.yml`, run `git diff --check main...HEAD`, `gofmt -s`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, and all 4 `CGO_ENABLED=0` cross-builds (`linux/amd64`, `windows/amd64`, `darwin/arm64`, `darwin/amd64`).
+- [x] Add `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1) at repository root.
+- [x] Add `.github/ISSUE_TEMPLATE/bug_report.yml` and `.github/ISSUE_TEMPLATE/feature_request.yml` (valid GitHub Issue Forms YAML, keeping `config.yml` security advisory redirect intact).
+- [x] Create a crisp, reproducible TUI demo visual at `docs/assets/dendro-chat-tui.svg` and embed it near the top of `README.md`.
+- [x] Update `README.md`, `conductor/product.md`, and `conductor/tech-stack.md` to document Apache/Nginx access logs, CSV/TSV, transparent `.gz` ingestion, configurable `--stream`/`--no-stream` TUI streaming, and community docs.
+- [x] Check off all Track 008 items in `plan.md` and mark `008-public-launch-formats-streaming` completed (`[x]`) in `conductor/tracks.md`.
+- [x] **Verification**: Validate all `.github/ISSUE_TEMPLATE/*.yml`, run `git diff --check main...HEAD`, `gofmt -s`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, and all 4 `CGO_ENABLED=0` cross-builds (`linux/amd64`, `windows/amd64`, `darwin/arm64`, `darwin/amd64`).

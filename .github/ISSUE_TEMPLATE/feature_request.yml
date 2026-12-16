@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new log format, investigation capability, TUI improvement, or CLI option for dendro.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of `dendro` does this proposal relate to?
+      options:
+        - Log Parsers / Formats
+        - Store / Query / Correlation
+        - LLM / Streaming / Agent
+        - Interactive Chat TUI / Export
+        - CLI / Config / Release
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the operational, security, or log-analysis workflow pain point this would solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flags, format support, or UX you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional — any workarounds, existing flags, or alternative designs you considered.
+    validations:
+      required: false

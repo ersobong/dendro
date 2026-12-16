@@ -26,6 +26,9 @@ flowchart TD
     Engine --> Detector["Format & Timestamp Detector (internal/parser)"]
     Detector --> JSONL["JSON / JSONL Parser"]
     Detector --> Syslog["Syslog (RFC 3164 / 5424) & Logfmt Parser"]
+    Detector --> AccessCSV["Access Log (CLF/Combined) & CSV/TSV Parsers"]
+    Engine --> Gzip["Transparent Gzip Adapter (compress/gzip)"]
+    Gzip --> Detector
     Engine --> EVTX["Offline EVTX & BinXml Parser (internal/evtx)"]
 
     Engine --> Profiler["Field & Schema Profiler (internal/schema)"]
@@ -54,7 +57,10 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
     1. **JSONL / JSON**: Lines starting with `{` and valid JSON objects. Extracts standard fields via heuristic synonym maps (`timestamp`/`@timestamp`/`ts`/`time`/`date`, `level`/`severity`/`lvl`/`log.level`, `message`/`msg`/`log`, `service`/`app`/`logger`, `host`/`hostname`, `pid`/`procid`) and treats all remaining keys (including flattened dotted paths like `http.status_code`) as candidate dynamic fields.
     2. **Syslog RFC 5424**: `<PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [STRUCTURED-DATA] MSG`. Parses structured data `[id k="v" ...]` and any trailing `key=value` or JSON payload in `MSG`.
     3. **Syslog RFC 3164 & Common Text Logs**: `TIMESTAMP HOSTNAME APP[PID]: MSG` or `TIMESTAMP [LEVEL] APP: MSG`. Extracts trailing `key=value` pairs (logfmt) or inline patterns (IP addresses, HTTP status/method, durations, UUIDs) as candidate fields.
-    4. **Native Offline Windows Event Logs (`.evtx`, `internal/evtx`)**: Detected by the 8-byte `ElfFile\x00` magic header before text/binary classification during `store.Open`. Pure-Go stdlib `[MS-EVEN6]` `ElfChnk\x00` chunk scanner and `BinXml` decoder with zero third-party dependencies, `FILETIME` sentinel guards (`0` / `0x7fffffffffffffff`), audit `Keywords` decoding (`Audit Failure` / `Audit Success`), forensic corrupt/truncated chunk resilience, and `os.File.ReadAt` random-access record retrieval (`ChunkOffset`, `RecordOffset`, `RecordSize`).
+    4. **Apache / Nginx Access Logs (`FormatAccessLog`, `internal/parser/accesslog.go`)**: Parses CLF and Combined formats (plus optional trailing Nginx/proxy `key=value` attributes), normalizes `[02/Jan/2006:15:04:05 -0700]` to UTC, derives canonical severity from HTTP status codes, and populates `remote_ip`, `ident`, `auth_user`, `method`, `path`, `protocol`, `status`, `bytes`, `referer`, and `user_agent`.
+    5. **CSV & TSV (`FormatCSV` / `FormatTSV`, `internal/parser/csv.go`)**: Uses Go stdlib `encoding/csv` (`LazyQuotes = true`), treats row 1 as headers while preserving 1-based file line numbers (`[events.csv:2]`), maps canonical column aliases, and records all remaining non-empty columns in `Fields`.
+    6. **Transparent Gzip Ingestion (`internal/store/gzip_adapter.go`)**: Detects `0x1f 0x8b` gzip magic bytes prior to binary screening, decompresses via stdlib `compress/gzip` (`Multistream(true)`), enforces a 256 MiB per-file uncompressed cap (`DefaultMaxGzipBytes`), salvages partial lines with `FileOverview.Warnings` on corrupt/truncated trailers, and supports all text-based formats with `[file.gz:line]` citations.
+    7. **Native Offline Windows Event Logs (`.evtx`, `internal/evtx`)**: Detected by the 8-byte `ElfFile\x00` magic header before text/binary classification during `store.Open`. Pure-Go stdlib `[MS-EVEN6]` `ElfChnk\x00` chunk scanner and `BinXml` decoder with zero third-party dependencies, `FILETIME` sentinel guards (`0` / `0x7fffffffffffffff`), audit `Keywords` decoding (`Audit Failure` / `Audit Success`), forensic corrupt/truncated chunk resilience, and `os.File.ReadAt` random-access record retrieval (`ChunkOffset`, `RecordOffset`, `RecordSize`).
 - **Zero-Prompt Timestamp Engine**:
   - Ordered layout matcher + fast path caching per file: Once a file's timestamp layout is identified on the first lines, subsequent lines try the cached layout first (`O(1)` layout selection) before falling back to the full parser chain.
   - Handles ISO-8601 / RFC 3339, RFC 3164 (with smart year inference from file `ModTime`), Apache/Nginx CLF, custom date-times, and numeric/string Unix epochs (auto-distinguishing seconds, milliseconds, microseconds, and nanoseconds by magnitude).
@@ -75,7 +81,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
 ### 2.4 OpenAI-Compatible Client & Tool-Calling Agent (`internal/llm`, `internal/agent`)
 - **Pure-Go HTTP Client (`internal/llm`)**:
   - Talks directly to `<base_url>/chat/completions`, `<base_url>/models`, `<origin>/props`, and `<origin>/api/show` using standard `net/http`.
-  - Supports OpenAI tool-calling (`tools`, `tool_calls`, `role: "tool"`) and automatic context-window probing (`DetectContextWindow`).
+  - Supports OpenAI tool-calling (`tools`, `tool_calls`, `role: "tool"`), OpenAI-compatible Server-Sent Events (`ChatCompletionStream` parsing `text/event-stream` `delta.content` and incremental `delta.tool_calls` fragments with automatic non-SSE `application/json` fallback and context cancellation), and automatic context-window probing (`DetectContextWindow`).
   - Supports configurable parameters (resolved from code defaults -> local config file `.dendro.json` -> environment variables -> CLI flags):
     - `BaseURL`: default `http://localhost:11434/v1`
     - `Model`: default `ggml-org/gpt-oss-20b-GGUF:mxfp4`
@@ -83,6 +89,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
     - `Timeout`: default `180s`
     - `MaxTurns`: default `12` tool-calling turns per question
     - `ContextWindow`: `--context-window` (`0` = auto-detect, falling back to `8192` for `granite`/`3b`/`7b`/`8b`/`mini`/`phi` and `65536` otherwise)
+    - `Stream`: default `true` (overridden by `.dendro.json` `"stream"`, `DENDRO_STREAM`, or `--stream` / `--no-stream`)
 - **Adaptive Context-Window Guardrails & Small-Model Resilience (`8K`–`64K+`)**:
   - `config.BudgetForContextWindow` scales `MaxInputBytes`, `QueryDefaultLimit` (`15` in 8K vs. `50` in 64K), `QueryMaxLimit` (`25` vs. `100`), `ContextMaxLines`, `ContextMaxWindowResults`, and `MaxLinePreviewRunes` (`200` vs. `500`).
   - **Compact Tool Schemas**: All 5 tool definitions stay flat and concise (< 800 tokens / < 2,800 JSON bytes).
@@ -92,7 +99,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
 
 ### 2.5 Interactive Chat TUI, Agent Lifecycle Hooks & Transcript Export (`internal/tui`, `internal/agent`, `internal/transcript`)
 - **Agent Lifecycle Event Hooks (`internal/agent`)**:
-  - `AgentOptions.OnEvent` (`func(AgentEvent)`) emits ordered lifecycle events (`EventLLMStart`, `EventToolStart`, `EventToolEnd`, `EventComplete`, `EventError`) during `Agent.Ask`. When `OnEvent` is `nil`, behavior is completely unchanged, keeping `internal/agent` decoupled from Bubble Tea.
+  - `AgentOptions.OnEvent` (`func(AgentEvent)`) emits ordered lifecycle events (`EventLLMStart`, `EventTokenDelta`, `EventToolStart`, `EventToolEnd`, `EventComplete`, `EventError`) during `Agent.Ask`. When `OnEvent` is `nil`, behavior is completely unchanged, keeping `internal/agent` decoupled from Bubble Tea. When `AgentOptions.Stream` is `true` and `OnEvent != nil`, `Agent.Ask` calls `ChatCompletionStream` to emit real-time `EventTokenDelta` chunks.
 - **Bubble Tea Chat TUI (`internal/tui`) & `--plain` / Non-TTY Fallback (`internal/cli`)**:
   - `internal/cli` detects interactive TTY streams via `github.com/charmbracelet/x/term` and launches the full-screen Bubble Tea UI (`internal/tui`), automatically falling back to the line-based REPL when non-TTY or when `--plain` is specified.
   - `internal/tui` (`model.go`, `render.go`, `styles.go`, `inspector.go`, `markdown.go`) implements a 3-zone layout (pinned status bar, scrollable transcript viewport with Markdown & `[file:line]` citation highlighting, multi-line composer & keybind footer), live spinner + `AgentEvent` activity, `Ctrl+T` collapsible tool-call traces, `Tab`/`F2` tabbed Inspector overlay (`Overview`, `Files`, `Schema`), `Ctrl+C` turn cancellation, `Ctrl+E` export prompt, and `?` help overlay, verified via headless `tui_test.go` tests.
@@ -115,19 +122,23 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  │   ├── workflow.md              # Spec-driven development & testing workflow
  │   ├── tracks.md                # Registry of development tracks
  │   └── tracks/                  # Detailed per-track spec.md & plan.md files
+ ├── docs/
+ │   └── assets/
+ │       └── dendro-chat-tui.svg  # Reproducible dark-theme TUI demo visual embedded in README.md
  ├── internal/
  │   ├── config/                  # CLI flags, env vars & ContextBudget policy loader
  │   ├── evtx/                    # Pure-Go stdlib [MS-EVEN6] .evtx & BinXml parser (corrupt-chunk resilient)
  │   ├── evtxtest/                # Deterministic synthetic .evtx binary fixture builder for tests
- │   ├── parser/                  # Timestamp auto-detector, JSONL, RFC3164/5424 & logfmt parsers
+ │   ├── parser/                  # Timestamp auto-detector, JSONL, RFC3164/5424, access_log, CSV/TSV & logfmt parsers
  │   ├── schema/                  # Deterministic field profiler & batched LLM semantic field inferrer
- │   ├── store/                   # Streaming log indexer, byte-offset reader & query/aggregation engine
- │   ├── llm/                     # OpenAI-compatible HTTP client & context-window auto-detection
+ │   ├── store/                   # Streaming log indexer, transparent gzip adapter, byte-offset reader & query/aggregation engine
+ │   ├── llm/                     # OpenAI-compatible HTTP client (SSE streaming & context-window auto-detection)
  │   ├── agent/                   # Tool-calling investigation loop, compaction, fallback parser & AgentEvent hooks
  │   ├── transcript/              # Thread-safe session recorder & Markdown transcript exporter
- │   ├── tui/                     # Bubble Tea 3-zone chat TUI, Markdown renderer & tabbed Inspector overlay
+ │   ├── tui/                     # Bubble Tea 3-zone chat TUI, live streaming renderer & tabbed Inspector overlay
  │   └── cli/                     # One-shot commands (inspect, ask), 3-layer versioning (VERSION), TTY detection & chat (TUI / --plain REPL)
  ├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
+ ├── CODE_OF_CONDUCT.md           # Contributor Covenant v2.1
  ├── CONTRIBUTING.md              # Contribution guidelines
  ├── LICENSE                      # MIT License
  ├── Makefile                     # Local build/test/vet/fmt targets with git describe & branch ldflags

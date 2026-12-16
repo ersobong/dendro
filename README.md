@@ -2,9 +2,11 @@
 
 **Dendro (`dendro`)** is a lightweight, local-first CLI for **consultants, IT engineers, and security analysts** who need to drop onto a set of unfamiliar log files and start asking questions right away—without writing custom parsers, normalizing timestamps, setting up a SIEM/pipeline, or manually slicing files with `grep`, `awk`, and `jq`.
 
-Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, timestamped text/`logfmt`, and native offline Windows Event Log `.evtx` files on both Linux and Windows), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed `CGO_ENABLED=0` static Go binary with **zero external runtime dependencies** (using pure-Go MIT Bubble Tea packages for the interactive TUI) and supports fully offline deterministic inspection via `--no-llm`.
+Point `dendro` at a single log file or a directory of mixed logs and it automatically detects formats (JSON/JSONL, syslog, Apache/Nginx access logs, CSV/TSV, timestamped text/`logfmt`, gzip-compressed `.gz` logs, and native offline Windows Event Log `.evtx` files on both Linux and Windows), normalizes timestamps to UTC, infers field schemas, and lets you ask natural-language timeline and investigation questions backed by `[file:line]` citations. Because operational and security logs often contain sensitive organizational data, Dendro is **designed to run against a locally hosted LLM** (any OpenAI-compatible endpoint, including small 3B–8B models) so log files stay on your machine or private network. It ships as a single MIT-licensed `CGO_ENABLED=0` static Go binary with **zero external runtime dependencies** (using pure-Go MIT Bubble Tea packages for the interactive TUI) and supports fully offline deterministic inspection via `--no-llm`.
 
 *Named after **dendrochronology**—the science of reading rings in timber to reconstruct timelines of events.*
+
+![dendro interactive chat TUI](docs/assets/dendro-chat-tui.svg)
 
 ## Key Features
 
@@ -12,7 +14,10 @@ Point `dendro` at a single log file or a directory of mixed logs and it automati
   - JSON / JSONL
   - RFC 5424 syslog (with structured data)
   - RFC 3164 BSD syslog
+  - Apache / Nginx Common & Combined Access Logs (`access_log`) — parses UTC timestamps, maps HTTP status codes to canonical severity (`5xx` → `ERROR`, `4xx` → `WARN`, `1xx–3xx` → `INFO`), and extracts `remote_ip`, `method`, `path`, `protocol`, `status`, `bytes`, `referer`, `user_agent`, and trailing Nginx key-value attributes
+  - CSV & TSV (`csv` / `tsv`) — RFC 4180 CSV and tab-delimited TSV via Go stdlib `encoding/csv`, mapping row-1 headers to canonical and dynamic fields while preserving 1-based file line numbers (`[events.csv:2]`)
   - Timestamped text + `logfmt`
+  - Transparent Gzip (`.gz`) ingestion — detects `0x1f 0x8b` magic headers before binary classification, supports multi-stream `.gz` archives across all text-based formats (`*.log.gz`, `*.jsonl.gz`, `*.csv.gz`), enforces a 256 MiB per-file decompression cap (bomb guard), salvages partial valid lines with non-fatal warnings on truncated/corrupt streams, and preserves `[file.gz:line]` citations
   - Native offline Windows Event Log (`.evtx`) on both Linux and Windows — pure-Go `[MS-EVEN6]` `BinXml` parser with zero external dependencies, automatic `Audit Failure`/`Audit Success` keyword decoding, corrupt-chunk salvage, and cross-file UTC timeline correlation alongside Linux/application logs
 
 - **Automatic Timestamp Detection & UTC Normalization** – Supports RFC 3339 / ISO‑8601, BSD syslog (with smart reference‑year and leap‑year/rollover inference), Apache CLF, RFC 1123/2822, slash dates, and Unix epochs (`s`, `ms`, `us`, `ns`).  Per‑file `O(1)` layout caching keeps detection fast.
@@ -30,7 +35,7 @@ Point `dendro` at a single log file or a directory of mixed logs and it automati
 
   Includes rolling tool-output compaction, atomic oldest-turn eviction, empty-response / `finish_reason: "length"` auto-compact retry with snapshot rollback, and resilient fallback tool-call parsing (`<tool_call>`, `[TOOL_CALLS]`, fenced/raw JSON, object/double-encoded arguments) for 3B–8B models.  Answers include `[file:line]` citations.
 
-- **Modern Full‑Screen Chat TUI & Inspector Overlay** – `dendro chat <path>` launches a 3-zone Bubble Tea terminal UI (pinned status bar, scrollable transcript viewport with Markdown rendering & `[file:line]` citation highlighting, multi-line composer & keybind footer) featuring a live spinner and real-time tool-call activity, `Ctrl+T` collapsible tool traces, a toggleable tabbed Inspector overlay (`Tab` / `F2` → Overview, Files, Schema), and automatic `--plain` / non-TTY REPL fallback.
+- **Modern Full‑Screen Chat TUI & Configurable SSE Streaming** – `dendro chat <path>` launches a 3-zone Bubble Tea terminal UI (pinned status bar, scrollable transcript viewport with Markdown rendering & `[file:line]` citation highlighting, multi-line composer & keybind footer) featuring token-by-token OpenAI-compatible SSE streaming (`--stream` on by default, `--no-stream` / `DENDRO_STREAM=false` / `"stream": false` opt-out, automatic non-SSE JSON fallback, and `stream: on/off` status in `/model`), a live spinner and real-time tool-call activity, `Ctrl+T` collapsible tool traces, a toggleable tabbed Inspector overlay (`Tab` / `F2` → Overview, Files, Schema), and automatic `--plain` / non-TTY REPL fallback.
 
 - **Markdown Transcript Export** – Save investigations via `/export [--clean] [path]` or `Ctrl+E` as self-contained Markdown reports with session metadata, Q&A turns, and collapsible `<details>` tool-call traces by default (`--clean` omits tool traces).
 
@@ -43,8 +48,8 @@ $ dendro inspect <path> [--no-llm] [--json]
 # Ask a question – uses LLM by default (auto-detects context window or pass --context-window)
 $ dendro ask <path> "<question>" [--context-window 8192] [--json]
 
-# Interactive chat – full-screen Bubble Tea TUI (auto-falls back to --plain on non-TTY)
-$ dendro chat <path> [--context-window 8192] [--plain]
+# Interactive chat – full-screen Bubble Tea TUI (auto-falls back to --plain on non-TTY; --no-stream disables SSE streaming)
+$ dendro chat <path> [--context-window 8192] [--plain] [--no-stream]
 # Slash commands: /overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /clear (TUI), /help, /quit (/exit)
 ```
 
@@ -114,7 +119,8 @@ Dendro resolves configuration in the following order (highest precedence last):
      "api_key": "local-key",
      "timeout_seconds": 180,
      "max_turns": 12,
-     "context_window": 0
+     "context_window": 0,
+     "stream": true
    }
    ```
    When `context_window` is `0` (auto-detect), Dendro probes `<base_url>/models` (`max_model_len`, `context_length`, `context_window`, `n_ctx`, `meta.n_ctx_train`), `<origin>/props`, and `<origin>/api/show`, falling back to `8192` tokens for small-model identifiers (`granite`, `3b`, `7b`, `8b`, `mini`, `phi`) and `65536` otherwise.
@@ -123,11 +129,12 @@ Dendro resolves configuration in the following order (highest precedence last):
    {
      "base_url": "http://localhost:11434/v1",
      "model": "granite4.2:8b",
-     "context_window": 8192
+     "context_window": 8192,
+     "stream": true
    }
    ```
-3. **Environment variables** – `DENDRO_BASE_URL` / `OPENAI_BASE_URL`, `DENDRO_MODEL` / `OPENAI_MODEL`, `DENDRO_API_KEY` / `OPENAI_API_KEY`, `DENDRO_TIMEOUT_SECONDS`, `DENDRO_MAX_TURNS`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`.
-4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--context-window`, `--no-llm`, `--json`, `--plain`.
+3. **Environment variables** – `DENDRO_BASE_URL` / `OPENAI_BASE_URL`, `DENDRO_MODEL` / `OPENAI_MODEL`, `DENDRO_API_KEY` / `OPENAI_API_KEY`, `DENDRO_TIMEOUT_SECONDS`, `DENDRO_MAX_TURNS`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`, `DENDRO_STREAM`.
+4. **CLI flags** – `--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--max-turns`, `--context-window`, `--stream`, `--no-stream`, `--no-llm`, `--json`, `--plain`.
 
 ## Prebuilt Releases & Version Verification
 
@@ -144,28 +151,33 @@ Dendro resolves configuration in the following order (highest precedence last):
 ## Project Structure & Development Quickstart
 
 ```
+├── .github/
+│   ├── ISSUE_TEMPLATE/  # Bug report & feature request forms + security redirect
+│   └── workflows/       # CI & on-demand multi-platform release workflows
 ├── cmd/dendro/          # CLI entry point
 ├── conductor/           # Tracks, product docs, workflow
+├── docs/assets/         # TUI visual assets (dendro-chat-tui.svg)
 ├── internal/config/     # Configuration & context-budget policy
 ├── internal/evtx/       # Pure-Go offline Windows Event Log (.evtx / BinXml) parser
-├── internal/parser/     # Log parsing logic
-├── internal/store/      # In‑memory store & query engine
+├── internal/parser/     # Log parsing logic (JSONL, syslog, access_log, CSV/TSV, logfmt)
+├── internal/store/      # In‑memory store, gzip adapter & query engine
 ├── internal/schema/     # Schema inference & batched LLM enrichment
-├── internal/llm/        # LLM client & context-window auto-detection
+├── internal/llm/        # OpenAI-compatible client (SSE streaming & context auto-detection)
 ├── internal/agent/      # Investigation agent, compaction & tool parser
 ├── internal/transcript/ # Session recorder & Markdown transcript exporter
 ├── internal/tui/        # Bubble Tea 3-zone chat TUI, Markdown renderer & Inspector overlay
 ├── internal/cli/        # CLI subcommands, 3-layer versioning (VERSION), TTY detection & --plain REPL fallback
 ├── testdata/            # Sample logs for tests
+├── CODE_OF_CONDUCT.md   # Contributor Covenant v2.1
+├── CONTRIBUTING.md
 ├── LICENSE
 ├── Makefile             # Local build/test/vet/fmt targets with git describe & branch ldflags
-├── go.mod
 ├── README.md
-├── CONTRIBUTING.md
-└── SECURITY.md
+├── SECURITY.md
+└── go.mod
 ```
 
-> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), Track 006 (Modern Chat TUI & Markdown Transcript Export), and Track 007 (Standard Go Versioning, Branch Metadata & Public Module Path) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), Track 006 (Modern Chat TUI & Markdown Transcript Export), Track 007 (Standard Go Versioning, Branch Metadata & Public Module Path), and Track 008 (Access Logs, CSV/TSV, Transparent `.gz` Ingestion, Configurable TUI SSE Streaming & OSS Community Polish) are complete.
 
 ### Build, Format, Vet, Test
 
@@ -192,4 +204,4 @@ $ ./bin/dendro ask testdata/mixed "Which trace_id experienced an upstream error 
 $ ./bin/dendro chat testdata/mixed
 ```
 
-For contribution guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security vulnerability privately, see [SECURITY.md](SECURITY.md). The project is licensed under the MIT license – see the [LICENSE](LICENSE) file.
+For contribution guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md). Community participation is governed by our [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). To report a bug or propose a feature, open an issue via the [GitHub Issue Forms](https://github.com/ersobong/dendro/issues/new/choose). To report a security vulnerability privately, see [SECURITY.md](SECURITY.md). The project is licensed under the MIT license – see the [LICENSE](LICENSE) file.

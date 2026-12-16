@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 610" width="960" height="610" role="img" aria-labelledby="title desc">
+  <title id="title">dendro chat interactive TUI demo</title>
+  <desc id="desc">Dark-theme terminal illustration showing dendro chat correlating nginx-access.log.gz, Security.evtx, and api.jsonl with tool-call traces, [file:line] citations, prompt composer, and keybind footer.</desc>
+
+  <defs>
+    <linearGradient id="winBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+      .ui-title { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; fill: #94A3B8; font-weight: 600; }
+      .bold { font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Outer Terminal Window -->
+  <rect x="8" y="8" width="944" height="594" rx="12" fill="url(#winBg)" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Window Title Bar -->
+  <path d="M 8 20 Q 8 8 20 8 L 940 8 Q 952 8 952 20 L 952 40 L 8 40 Z" fill="#1E293B"/>
+  <line x1="8" y1="40" x2="952" y2="40" stroke="#334155" stroke-width="1"/>
+  <circle cx="28" cy="24" r="6" fill="#EF4444"/>
+  <circle cx="48" cy="24" r="6" fill="#F59E0B"/>
+  <circle cx="68" cy="24" r="6" fill="#22C55E"/>
+  <text x="480" y="28" text-anchor="middle" class="ui-title">dendro chat ./incident-logs</text>
+
+  <!-- Zone 1: Pinned Header / Status Bar (matching TopBar / TopBarBadge) -->
+  <rect x="20" y="50" width="920" height="30" rx="5" fill="#60A5FA"/>
+  <rect x="26" y="55" width="98" height="20" rx="4" fill="#C084FC"/>
+  <text x="75" y="69" text-anchor="middle" class="mono-sm bold" fill="#0F172A">dendro chat</text>
+  <text x="136" y="69" class="mono-sm" fill="#0F172A">
+    <tspan class="bold">Model:</tspan> gpt-4o-mini (64K)  |  <tspan class="bold">stream: on</tspan>  |  4 files · 14,820 records · access_log, evtx, jsonl, gz
+  </text>
+
+  <!-- Zone 2: Conversation Transcript Viewport -->
+  <rect x="20" y="88" width="920" height="404" rx="6" fill="#0B1120" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- User Turn -->
+  <text x="36" y="114" class="mono bold" fill="#60A5FA">You</text>
+  <text x="36" y="135" class="mono" fill="#E5E7EB">Correlate the 502 errors in nginx-access.log.gz with Security.evtx auth failures and api.jsonl.</text>
+
+  <!-- Divider -->
+  <line x1="36" y1="150" x2="924" y2="150" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Assistant Header + Live Streaming Badge -->
+  <text x="36" y="172" class="mono bold" fill="#4ADE80">Dendro</text>
+  <rect x="102" y="159" width="124" height="17" rx="4" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <circle cx="114" cy="167.5" r="3.5" fill="#4ADE80"/>
+  <text x="124" y="171.5" class="mono-sm" fill="#94A3B8">SSE stream: on</text>
+
+  <!-- Collapsible Tool-Call Trace Cards -->
+  <rect x="36" y="184" width="888" height="52" rx="6" fill="#111827" stroke="#334155" stroke-width="1"/>
+  <text x="50" y="205" class="mono-sm" fill="#C084FC">▸ <tspan class="bold" fill="#E5E7EB">query_logs</tspan><tspan fill="#94A3B8">(severity="ERROR", file="nginx-access.log.gz")</tspan> <tspan fill="#4ADE80">→ 24 matches (18ms)</tspan></text>
+  <text x="50" y="225" class="mono-sm" fill="#C084FC">▸ <tspan class="bold" fill="#E5E7EB">get_log_context</tspan><tspan fill="#94A3B8">(utc="2026-03-14T14:22:08Z", window="60s")</tspan> <tspan fill="#4ADE80">→ 3 files correlated</tspan></text>
+
+  <!-- Structured Assistant Answer with [file:line] Citations -->
+  <text x="36" y="258" class="mono bold" fill="#E5E7EB">Root-Cause Timeline (UTC)</text>
+  <line x1="36" y1="264" x2="232" y2="264" stroke="#475569" stroke-width="1"/>
+
+  <text x="36" y="286" class="mono" fill="#E5E7EB">The HTTP 502 spike in the gzipped edge log aligns with an upstream auth failure cascade:</text>
+
+  <text x="44" y="313" class="mono" fill="#C084FC">•</text>
+  <text x="60" y="313" class="mono" fill="#E5E7EB">
+    <tspan class="bold" fill="#22D3EE">[Security.evtx:184]</tspan> Event ID 4625 (<tspan fill="#F87171">Audit Failure</tspan>) for <tspan fill="#F3F4F6">svc-api</tspan> from <tspan fill="#94A3B8">198.51.100.42</tspan> at 14:22:05Z.
+  </text>
+
+  <text x="44" y="337" class="mono" fill="#C084FC">•</text>
+  <text x="60" y="337" class="mono" fill="#E5E7EB">
+    <tspan class="bold" fill="#22D3EE">[api.jsonl:903]</tspan> Token refresh rejected (<tspan fill="#F87171">upstream_auth_denied</tspan>) on backend pool at 14:22:07Z.
+  </text>
+
+  <text x="44" y="361" class="mono" fill="#C084FC">•</text>
+  <text x="60" y="361" class="mono" fill="#E5E7EB">
+    <tspan class="bold" fill="#22D3EE">[nginx-access.log.gz:4182]</tspan> 24 consecutive <tspan fill="#F87171">502</tspan> responses on <tspan fill="#F3F4F6">GET /v1/orders</tspan> starting 14:22:08Z.
+  </text>
+
+  <text x="36" y="393" class="mono bold" fill="#E5E7EB">Next Check</text>
+  <text x="36" y="415" class="mono" fill="#E5E7EB">
+    Rotate the expired <tspan fill="#F3F4F6">svc-api</tspan> credential and inspect <tspan class="bold" fill="#22D3EE">[nginx-access.log.gz:4180-4210]</tspan> for retry storms.
+  </text>
+
+  <!-- Streaming / Tool Trace & Export Hints -->
+  <text x="36" y="448" class="mono-sm" fill="#9CA3AF">Tool Calls: 2 — press Ctrl+T to expand cards · Ctrl+E or /export to save Markdown report</text>
+
+  <!-- Subtle Inline Inspector Status Pill inside viewport bottom -->
+  <rect x="36" y="460" width="888" height="22" rx="4" fill="#111827" stroke="#1E293B" stroke-width="1"/>
+  <text x="48" y="475" class="mono-sm" fill="#94A3B8">
+    <tspan class="bold" fill="#60A5FA">Inspector (Tab):</tspan> <tspan fill="#E5E7EB">Overview</tspan> · Files (4) · Schema (19 fields)   |   Range: 14:20:00Z – 14:25:00Z
+  </text>
+
+  <!-- Zone 3: Multi-Line Composer & Keybind Footer -->
+  <rect x="20" y="500" width="920" height="54" rx="6" fill="#0F172A" stroke="#475569" stroke-width="1.25"/>
+  <text x="36" y="523" class="mono" fill="#60A5FA">&gt;</text>
+  <text x="52" y="523" class="mono" fill="#9CA3AF">Ask a follow-up or type /help, /overview, /export...</text>
+  <rect x="466" y="511" width="8" height="15" rx="1" fill="#60A5FA" opacity="0.85"/>
+  <text x="36" y="543" class="mono-sm" fill="#64748B">Alt+Enter newline · ↑/↓ history · /model to verify stream: on</text>
+
+  <!-- Keybinding Footer Bar (matching FooterBar / FooterKey in styles.go & render.go) -->
+  <rect x="20" y="562" width="920" height="26" rx="4" fill="#60A5FA"/>
+  <text x="34" y="579" class="mono-sm" fill="#0F172A">
+    <tspan class="bold">Enter</tspan> Send   <tspan class="bold">Tab</tspan> Inspector   <tspan class="bold">Ctrl+T</tspan> Tools   <tspan class="bold">Ctrl+E</tspan> Export   <tspan class="bold">Ctrl+C</tspan> Cancel   <tspan class="bold">Ctrl+D</tspan> Quit   <tspan class="bold">?</tspan> Help
+  </text>
+</svg>
