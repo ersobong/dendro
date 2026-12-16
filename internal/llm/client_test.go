@@ -840,4 +840,143 @@ func TestChatCompletionStream(t *testing.T) {
 			t.Fatalf("unexpected ContextLengthExceededError fields: %+v", ctxErr)
 		}
 	})
+
+	t.Run("eof_without_done_or_trailing_newline", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"eof-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"eof-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"EOF\"},\"finish_reason\":\"stop\"}]}")
+		}))
+		defer srv.Close()
+
+		client := newTestClient(srv.URL, config.Config{Model: "m1"})
+		var deltas []string
+		resp, err := client.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, func(delta string) {
+			deltas = append(deltas, delta)
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletionStream EOF failed: %v", err)
+		}
+		if len(deltas) != 2 || resp.Choices[0].Message.Content != "Hello EOF" || resp.Choices[0].FinishReason != "stop" {
+			t.Fatalf("unexpected EOF response: deltas=%#v resp=%+v", deltas, resp)
+		}
+	})
+
+	t.Run("sse_error_chunk_and_midstream_context_length_exceeded", func(t *testing.T) {
+		// Generic SSE error chunk
+		srvGeneric := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n")
+		}))
+		defer srvGeneric.Close()
+
+		clientGeneric := newTestClient(srvGeneric.URL, config.Config{Model: "m1"})
+		_, err := clientGeneric.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "upstream overloaded") {
+			t.Fatalf("expected generic stream error, got %v", err)
+		}
+
+		// Mid-stream ContextLengthExceededError on HTTP 200 SSE
+		srvCtx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"error\":{\"code\":400,\"message\":\"request (9500 tokens) exceeds the available context size (8192 tokens)\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9500,\"n_ctx\":8192}}\n\n")
+		}))
+		defer srvCtx.Close()
+
+		clientCtx := newTestClient(srvCtx.URL, config.Config{Model: "m1"})
+		_, err = clientCtx.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		var ctxErr *ContextLengthExceededError
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected *ContextLengthExceededError from mid-stream SSE error, got %T: %v", err, err)
+		}
+		if ctxErr.PromptTokens != 9500 || ctxErr.ContextWindow != 8192 {
+			t.Fatalf("unexpected mid-stream ContextLengthExceededError: %+v", ctxErr)
+		}
+	})
+
+	t.Run("max_response_bytes_cap_with_sniffer_whitespace", func(t *testing.T) {
+		// Leading whitespace + JSON exceeding 10 MiB combined must fail via sniffer accounting.
+		srvJSONOver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(strings.Repeat(" ", 1024)))
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("a", maxResponseBytes) + `"}}]}`))
+		}))
+		defer srvJSONOver.Close()
+
+		c1 := newTestClient(srvJSONOver.URL, config.Config{Model: "m1"})
+		_, err := c1.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 10 MiB limit") {
+			t.Fatalf("expected 10 MiB limit error for sniffer JSON path, got %v", err)
+		}
+
+		// Pure whitespace exceeding 10 MiB in sniffer must also fail cleanly.
+		srvWSOver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			chunk := []byte(strings.Repeat(" ", 64*1024))
+			for written := 0; written <= maxResponseBytes; written += len(chunk) {
+				_, _ = w.Write(chunk)
+			}
+		}))
+		defer srvWSOver.Close()
+
+		c2 := newTestClient(srvWSOver.URL, config.Config{Model: "m1"})
+		_, err = c2.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Hi"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 10 MiB limit") {
+			t.Fatalf("expected 10 MiB limit error for sniffer whitespace path, got %v", err)
+		}
+	})
+
+	t.Run("missing_and_negative_tool_call_index_and_empty_type", func(t *testing.T) {
+		// Missing index falls back to slice position; empty type defaults to "function".
+		srvMissing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"tc-miss\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"c0\",\"function\":{\"name\":\"get_log_overview\",\"arguments\":\"{}\"}},{\"id\":\"c1\",\"function\":{\"name\":\"query_logs\",\"arguments\":\"{\\\"limit\\\":5}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srvMissing.Close()
+
+		cMissing := newTestClient(srvMissing.URL, config.Config{Model: "m1"})
+		resp, err := cMissing.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Run tools"}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("ChatCompletionStream missing index failed: %v", err)
+		}
+		tcs := resp.Choices[0].Message.ToolCalls
+		if len(tcs) != 2 {
+			t.Fatalf("expected 2 tool calls, got %+v", tcs)
+		}
+		if tcs[0].ID != "c0" || tcs[0].Type != "function" || tcs[0].Function.Name != "get_log_overview" {
+			t.Fatalf("unexpected tool call 0: %+v", tcs[0])
+		}
+		if tcs[1].ID != "c1" || tcs[1].Type != "function" || tcs[1].Function.Name != "query_logs" {
+			t.Fatalf("unexpected tool call 1: %+v", tcs[1])
+		}
+
+		// Negative index returns explicit error.
+		srvNeg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"tc-neg\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c_bad\",\"function\":{\"name\":\"query_logs\",\"arguments\":\"{}\"}}]}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srvNeg.Close()
+
+		cNeg := newTestClient(srvNeg.URL, config.Config{Model: "m1"})
+		_, err = cNeg.ChatCompletionStream(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "Bad index"}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "invalid SSE tool_call index: -1") {
+			t.Fatalf("expected invalid SSE tool_call index error, got %v", err)
+		}
+	})
 }

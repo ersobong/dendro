@@ -692,4 +692,30 @@ func TestStreamConfigPrecedence(t *testing.T) {
 	if !strings.Contains(cfg.LogValue().String(), "stream=false") {
 		t.Errorf("cfg.LogValue() missing stream=false: %s", cfg.LogValue().String())
 	}
+
+	// 5. Conflicting/repeated CLI flags: last flag wins, and --stream=false disables streaming.
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"--stream", "--no-stream"}, false},
+		{[]string{"--no-stream", "--stream"}, true},
+		{[]string{"--stream=false"}, false},
+		{[]string{"--no-stream=false"}, true},
+	} {
+		clearProviderEnv(t)
+		var fOpts FlagOverrides
+		ffs := flag.NewFlagSet("dendro", flag.ContinueOnError)
+		BindFlags(ffs, &fOpts)
+		if err := ffs.Parse(tc.args); err != nil {
+			t.Fatalf("parse %v: %v", tc.args, err)
+		}
+		gotCfg, err := LoadFromDir(workDir, fOpts)
+		if err != nil {
+			t.Fatalf("LoadFromDir(%v): %v", tc.args, err)
+		}
+		if gotCfg.Stream != tc.want {
+			t.Fatalf("args %v: got Stream=%v, want %v", tc.args, gotCfg.Stream, tc.want)
+		}
+	}
 }

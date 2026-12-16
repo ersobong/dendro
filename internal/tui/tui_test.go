@@ -787,13 +787,28 @@ func TestStreamingCancelCtrlCAndSlashModelStatus(t *testing.T) {
 	}
 
 	m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !m.cancelling {
+		t.Fatal("expected cancelling=true after Ctrl+C during busy turn")
+	}
+	// Deltas arriving after Ctrl+C while cancelling must be ignored.
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "post-cancel delta"}))
+	if strings.Contains(m.streamingBuf.String(), "post-cancel delta") || strings.Contains(m.View(), "post-cancel delta") {
+		t.Fatalf("expected EventTokenDelta ignored after Ctrl+C:\n%s", m.View())
+	}
+
 	m.Update(askResultMsg{question: "Stream then cancel", err: context.Canceled})
-	if m.busy || m.streamingBuf.Len() != 0 {
-		t.Fatalf("expected busy=false and empty streamingBuf after cancel, busy=%v len=%d", m.busy, m.streamingBuf.Len())
+	if m.busy || m.cancelling || m.streamingBuf.Len() != 0 {
+		t.Fatalf("expected busy=false, cancelling=false, and empty streamingBuf after cancel, busy=%v cancelling=%v len=%d", m.busy, m.cancelling, m.streamingBuf.Len())
 	}
 	view := m.View()
 	if !strings.Contains(view, "Turn cancelled.") || strings.Contains(view, "Partial streamed chunk") {
 		t.Fatalf("expected Turn cancelled and cleared streaming chunk:\n%s", view)
+	}
+
+	// Stale EventTokenDelta arriving while idle (!m.busy) must be ignored.
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "stale idle delta"}))
+	if m.streamingBuf.Len() != 0 || strings.Contains(m.View(), "stale idle delta") {
+		t.Fatalf("expected stale EventTokenDelta while idle to be ignored:\n%s", m.View())
 	}
 
 	// 2. /model shows stream: on when Stream=true and stream: off when Stream=false.
@@ -814,6 +829,65 @@ func TestStreamingCancelCtrlCAndSlashModelStatus(t *testing.T) {
 	}
 }
 
+func TestTranscriptEntriesCacheDuringStreaming(t *testing.T) {
+	opts := testOptions(&fakeAgent{}, newTestRecorder())
+	opts.Stream = true
+	m := NewModel(context.Background(), opts)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.Update(askResultMsg{
+		question: "q1",
+		result: agent.AnswerResult{
+			Answer:    "First finalized answer [gateway.log:8].",
+			ToolTrace: []agent.ToolExecution{{Name: "query_logs", Arguments: "{}", Output: "{}"}},
+		},
+	})
+	if !m.cachedEntriesValid {
+		t.Fatal("expected cachedEntriesValid=true after askResultMsg")
+	}
+	cachedBeforeStream := m.cachedEntriesRendered
+
+	// Streaming deltas and spinner ticks must reuse the cached finalized prefix.
+	m.composer.SetValue("q2")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	cachedDuringTurn := m.cachedEntriesRendered
+	m.Update(agentEventMsg(agent.AgentEvent{Type: agent.EventTokenDelta, Turn: 1, Message: "streaming..."}))
+	m.Update(m.spinner.Tick())
+	if !m.cachedEntriesValid || m.cachedEntriesRendered != cachedDuringTurn || cachedDuringTurn == cachedBeforeStream {
+		t.Fatal("expected finalized entries cache to stay valid and invariant during streaming deltas and spinner ticks")
+	}
+	m.Update(askResultMsg{question: "q2", result: agent.AnswerResult{Answer: "Second answer."}})
+
+	// Ctrl+T must invalidate and rebuild the cache with expanded tool cards.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	if !m.cachedEntriesValid || !strings.Contains(m.cachedEntriesRendered, "query_logs") {
+		t.Fatal("expected Ctrl+T to refresh cached entries with expanded tool details")
+	}
+
+	// WindowSizeMsg with new width updates cachedEntriesWrapW.
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
+	if !m.cachedEntriesValid || m.cachedEntriesWrapW != 58 {
+		t.Fatalf("expected cache rebuilt for wrapW=58, valid=%v wrapW=%d", m.cachedEntriesValid, m.cachedEntriesWrapW)
+	}
+}
+
+type testProgramModel struct {
+	*Model
+	onAskResult chan struct{}
+}
+
+func (w *testProgramModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := w.Model.Update(msg)
+	if _, ok := msg.(askResultMsg); ok && w.onAskResult != nil {
+		select {
+		case <-w.onAskResult:
+		default:
+			close(w.onAskResult)
+		}
+	}
+	return w, cmd
+}
+
 func TestHeadlessProgramStreamingEventChannel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -825,7 +899,20 @@ func TestHeadlessProgramStreamingEventChannel(t *testing.T) {
 	opts.Stream = true
 
 	m := NewModel(ctx, opts)
-	p, done := startHeadlessProgram(t, ctx, m)
+	wrapped := &testProgramModel{Model: m, onAskResult: make(chan struct{})}
+	p := tea.NewProgram(
+		wrapped,
+		tea.WithInput(nil),
+		tea.WithOutput(io.Discard),
+		tea.WithoutRenderer(),
+		tea.WithoutSignalHandler(),
+		tea.WithContext(ctx),
+	)
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		done <- err
+	}()
 
 	p.Send(tea.WindowSizeMsg{Width: 80, Height: 24})
 	p.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("stream check")})
@@ -836,9 +923,12 @@ func TestHeadlessProgramStreamingEventChannel(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for streamingFakeAgent to finish")
 	}
+	select {
+	case <-wrapped.onAskResult:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Bubble Tea loop to process askResultMsg")
+	}
 
-	// Allow Bubble Tea loop to process askResultMsg, then quit cleanly.
-	time.Sleep(50 * time.Millisecond)
 	p.Send(tea.KeyMsg{Type: tea.KeyCtrlD})
 	waitProgramAndShutdown(t, done, m)
 

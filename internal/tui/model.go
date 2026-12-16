@@ -75,20 +75,25 @@ type Model struct {
 	height     int
 	autoScroll bool
 
-	entries           []transcriptEntry
-	history           []string
-	historyIdx        int
-	turnCounter       int
-	busy              bool
-	turnStart         time.Time
-	cancelTurn        context.CancelFunc
-	liveEvents        []string
-	streamingBuf      strings.Builder
-	showToolsExpanded bool
-	showInspector     bool
-	showHelp          bool
-	exportMode        bool
-	exportInput       string
+	entries               []transcriptEntry
+	history               []string
+	historyIdx            int
+	turnCounter           int
+	busy                  bool
+	cancelling            bool
+	turnStart             time.Time
+	cancelTurn            context.CancelFunc
+	liveEvents            []string
+	streamingBuf          strings.Builder
+	cachedEntriesRendered string
+	cachedEntriesValid    bool
+	cachedEntriesWrapW    int
+	cachedEntriesExpanded bool
+	showToolsExpanded     bool
+	showInspector         bool
+	showHelp              bool
+	exportMode            bool
+	exportInput           string
 }
 
 // NewModel initializes a Bubble Tea Model for Dendro chat.
@@ -227,6 +232,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = max(1, msg.Width)
 		m.height = max(1, msg.Height)
+		m.invalidateEntriesCache()
 		m.recalcLayout()
 		if m.showInspector {
 			m.inspector.Refresh(m.opts.Overview, m.opts.Schema, m.styles)
@@ -255,19 +261,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		ev := agent.AgentEvent(msg)
 		switch ev.Type {
 		case agent.EventTokenDelta:
-			if m.busy && ev.Message != "" {
+			if m.busy && !m.cancelling && ev.Message != "" {
 				m.streamingBuf.WriteString(ev.Message)
 				m.refreshViewport()
 			}
 		case agent.EventLLMStart, agent.EventToolStart:
-			m.streamingBuf.Reset()
-			if line := formatAgentEvent(ev); line != "" {
-				m.liveEvents = append(m.liveEvents, line)
-				if len(m.liveEvents) > 6 {
-					m.liveEvents = m.liveEvents[len(m.liveEvents)-6:]
+			if !m.cancelling {
+				m.streamingBuf.Reset()
+				if line := formatAgentEvent(ev); line != "" {
+					m.liveEvents = append(m.liveEvents, line)
+					if len(m.liveEvents) > 6 {
+						m.liveEvents = m.liveEvents[len(m.liveEvents)-6:]
+					}
 				}
+				m.refreshViewport()
 			}
-			m.refreshViewport()
 		default:
 			if line := formatAgentEvent(ev); line != "" {
 				m.liveEvents = append(m.liveEvents, line)
@@ -281,6 +289,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case askResultMsg:
 		m.busy = false
+		m.cancelling = false
 		if m.cancelTurn != nil {
 			m.cancelTurn()
 			m.cancelTurn = nil
@@ -303,6 +312,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				ToolTrace: msg.result.ToolTrace,
 			})
 		}
+		m.invalidateEntriesCache()
 		m.recalcLayout()
 		return m, nil
 
@@ -353,6 +363,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			m.exportMode = false
 			m.performExport(m.exportInput)
+			m.invalidateEntriesCache()
 			m.recalcLayout()
 		case tea.KeyEsc:
 			m.exportMode = false
@@ -373,6 +384,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "ctrl+c":
 		if m.busy && m.cancelTurn != nil {
+			m.cancelling = true
 			m.cancelTurn()
 			if len(m.liveEvents) == 0 || m.liveEvents[len(m.liveEvents)-1] != "Cancelling turn..." {
 				m.liveEvents = append(m.liveEvents, "Cancelling turn...")
@@ -385,10 +397,12 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.entries = append(m.entries, transcriptEntry{System: "Press Ctrl+D or type /quit to exit."})
+		m.invalidateEntriesCache()
 		m.refreshViewport()
 		return m, nil
 	case "ctrl+t":
 		m.showToolsExpanded = !m.showToolsExpanded
+		m.invalidateEntriesCache()
 		m.refreshViewport()
 		return m, nil
 	case "tab", "f2":
@@ -458,7 +472,9 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.handleSlashCommand(txt)
 		}
 		m.entries = append(m.entries, transcriptEntry{User: txt})
+		m.invalidateEntriesCache()
 		m.busy = true
+		m.cancelling = false
 		m.turnStart = time.Now()
 		m.streamingBuf.Reset()
 		m.liveEvents = nil

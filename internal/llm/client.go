@@ -537,12 +537,19 @@ func (c *Client) doChatRequest(ctx context.Context, req ChatRequest, accept stri
 }
 
 func decodeJSONChatResponse(r io.Reader) (ChatResponse, error) {
+	return decodeJSONChatResponseLimit(r, maxResponseBytes)
+}
+
+func decodeJSONChatResponseLimit(r io.Reader, limit int64) (ChatResponse, error) {
 	var respChat ChatResponse
-	body, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+	if limit < 0 {
+		limit = 0
+	}
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return respChat, err
 	}
-	if len(body) > maxResponseBytes {
+	if int64(len(body)) > limit {
 		return respChat, errors.New("response body exceeds 10 MiB limit")
 	}
 	if err := json.Unmarshal(body, &respChat); err != nil {
@@ -565,7 +572,7 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (ChatRespo
 }
 
 type sseToolCallDelta struct {
-	Index    int    `json:"index"`
+	Index    *int   `json:"index"`
 	ID       string `json:"id"`
 	Type     string `json:"type"`
 	Function struct {
@@ -594,22 +601,34 @@ type sseChunk struct {
 	Error   json.RawMessage `json:"error"`
 }
 
-func parseSSEChunkError(raw json.RawMessage) string {
+func parseSSEChunkError(raw json.RawMessage, fullPayload []byte) error {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return ""
+		return nil
 	}
+	if ctxErr := parseContextLengthExceededError(http.StatusBadRequest, fullPayload); ctxErr != nil {
+		return ctxErr
+	}
+	msgText := trimmed
 	var obj struct {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &obj); err == nil && strings.TrimSpace(obj.Message) != "" {
-		return strings.TrimSpace(obj.Message)
+		msgText = strings.TrimSpace(obj.Message)
+	} else {
+		var msg string
+		if err := json.Unmarshal(raw, &msg); err == nil && strings.TrimSpace(msg) != "" {
+			msgText = strings.TrimSpace(msg)
+		}
 	}
-	var msg string
-	if err := json.Unmarshal(raw, &msg); err == nil && strings.TrimSpace(msg) != "" {
-		return strings.TrimSpace(msg)
+	if synthetic, err := json.Marshal(struct {
+		Message string `json:"message"`
+	}{Message: msgText}); err == nil {
+		if ctxErr := parseContextLengthExceededError(http.StatusBadRequest, synthetic); ctxErr != nil {
+			return ctxErr
+		}
 	}
-	return trimmed
+	return fmt.Errorf("stream error: %s", msgText)
 }
 
 // ChatCompletionStream performs a streaming chat completion request using OpenAI-compatible SSE,
@@ -639,6 +658,7 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 	}
 
 	reader := bufio.NewReader(io.LimitReader(httpResp.Body, maxResponseBytes+1))
+	totalBytes := 0
 	if !strings.Contains(contentType, "text/event-stream") {
 		for {
 			b, readErr := reader.ReadByte()
@@ -651,12 +671,18 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 				}
 				return ChatResponse{}, readErr
 			}
+			totalBytes++
+			if totalBytes > maxResponseBytes {
+				return ChatResponse{}, errors.New("response body exceeds 10 MiB limit")
+			}
 			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
 				continue
 			}
 			_ = reader.UnreadByte()
+			totalBytes--
 			if b == '{' {
-				respChat, err := decodeJSONChatResponse(reader)
+				remaining := int64(maxResponseBytes - totalBytes)
+				respChat, err := decodeJSONChatResponseLimit(reader, remaining)
 				if err != nil {
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						return ChatResponse{}, ctxErr
@@ -674,7 +700,6 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 
 	var (
 		respChat       ChatResponse
-		totalBytes     int
 		role           string
 		contentBuf     strings.Builder
 		finishReason   string
@@ -702,8 +727,8 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 				if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 					return respChat, fmt.Errorf("invalid SSE chunk: %w", err)
 				}
-				if errMsg := parseSSEChunkError(chunk.Error); errMsg != "" {
-					return respChat, fmt.Errorf("stream error: %s", errMsg)
+				if streamErr := parseSSEChunkError(chunk.Error, []byte(payload)); streamErr != nil {
+					return respChat, streamErr
 				}
 				if chunk.ID != "" {
 					respChat.ID = chunk.ID
@@ -731,12 +756,19 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 					if ch.FinishReason != nil && *ch.FinishReason != "" {
 						finishReason = *ch.FinishReason
 					}
-					for _, tcd := range ch.Delta.ToolCalls {
-						tc, ok := toolCallsByIdx[tcd.Index]
+					for i, tcd := range ch.Delta.ToolCalls {
+						idx := i
+						if tcd.Index != nil {
+							idx = *tcd.Index
+						}
+						if idx < 0 {
+							return respChat, fmt.Errorf("invalid SSE tool_call index: %d", idx)
+						}
+						tc, ok := toolCallsByIdx[idx]
 						if !ok {
 							tc = &ToolCall{}
-							toolCallsByIdx[tcd.Index] = tc
-							toolArgBufs[tcd.Index] = &strings.Builder{}
+							toolCallsByIdx[idx] = tc
+							toolArgBufs[idx] = &strings.Builder{}
 						}
 						if tcd.ID != "" {
 							tc.ID = tcd.ID
@@ -748,7 +780,7 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest, onDe
 							tc.Function.Name += tcd.Function.Name
 						}
 						if tcd.Function.Arguments != "" {
-							toolArgBufs[tcd.Index].WriteString(tcd.Function.Arguments)
+							toolArgBufs[idx].WriteString(tcd.Function.Arguments)
 						}
 					}
 				}

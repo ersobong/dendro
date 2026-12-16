@@ -2099,4 +2099,62 @@ func TestAgentAskStreaming(t *testing.T) {
 			t.Fatalf("unexpected Answer with OnEvent=nil: %q", res2.Answer)
 		}
 	})
+
+	t.Run("stream_context_length_exceeded_retry_and_fallback_tool_call", func(t *testing.T) {
+		st := setupTestStore(t, false)
+		var call atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			n := call.Add(1)
+			switch n {
+			case 1:
+				// Mid-stream ContextLengthExceededError on HTTP 200 SSE triggers compaction retry.
+				fmt.Fprint(w, "data: {\"error\":{\"code\":400,\"message\":\"request (10500 tokens) exceeds the available context size (8192 tokens)\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":10500,\"n_ctx\":8192}}\n\n")
+			case 2:
+				// Streamed fallback XML tool_call content.
+				fmt.Fprint(w, "data: {\"id\":\"fb-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<tool_call>{\" }}]}\n\n")
+				fmt.Fprint(w, "data: {\"id\":\"fb-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"name\\\":\\\"get_log_overview\\\",\\\"arguments\\\":{}}</tool_call>\"},\"finish_reason\":\"stop\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			default:
+				fmt.Fprint(w, "data: {\"id\":\"fb-2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Recovered [auth.log:1].\"},\"finish_reason\":\"stop\"}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}
+		}))
+		defer srv.Close()
+
+		var events []AgentEvent
+		client := llm.NewClient(config.Config{BaseURL: srv.URL, Model: "test"})
+		ag, err := New(st, client, AgentOptions{
+			Stream: true,
+			OnEvent: func(ev AgentEvent) {
+				events = append(events, ev)
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		res, err := ag.Ask(context.Background(), "Recover and summarize")
+		if err != nil {
+			t.Fatalf("Ask: %v", err)
+		}
+		if res.TurnsUsed != 2 || res.ToolCalls != 1 || res.Answer != "Recovered [auth.log:1]." {
+			t.Fatalf("unexpected AnswerResult: %+v", res)
+		}
+		if call.Load() != 3 {
+			t.Fatalf("expected 3 server calls (overflow retry + fallback tool call + final answer), got %d", call.Load())
+		}
+		var sawToolStart, sawComplete bool
+		for _, ev := range events {
+			if ev.Type == EventToolStart && ev.ToolName == "get_log_overview" {
+				sawToolStart = true
+			}
+			if ev.Type == EventComplete {
+				sawComplete = true
+			}
+		}
+		if !sawToolStart || !sawComplete {
+			t.Fatalf("expected EventToolStart and EventComplete, got %+v", events)
+		}
+	})
 }
