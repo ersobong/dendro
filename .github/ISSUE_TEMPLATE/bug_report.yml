@@ -18,7 +18,9 @@ body:
       placeholder: |
         {
           "version": "v0.3.0",
-          "build": "source",
+          "build": "local",
+          "commit": "a1b2c3d",
+          "build_date": "2026-03-14T14:00:00Z",
           "go_version": "go1.26.0"
         }
       render: json

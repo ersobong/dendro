@@ -53,7 +53,7 @@ $ dendro chat <path> [--context-window 8192] [--plain] [--no-stream]
 # Slash commands: /overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /clear (TUI), /help, /quit (/exit)
 ```
 
-All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/transcript`, `internal/tui`, `internal/cli`, and `testdata/`) are complete. The `--no-llm` flag makes inspection fully offline, and `--plain` forces the classic line-based REPL.
+All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/evtxtest`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/transcript`, `internal/tui`, `internal/cli`, and `testdata/`) are complete. The `--no-llm` flag makes inspection fully offline, and `--plain` forces the classic line-based REPL.
 
 ### Chat TUI Keybindings
 
@@ -153,12 +153,14 @@ Dendro resolves configuration in the following order (highest precedence last):
 ```
 ├── .github/
 │   ├── ISSUE_TEMPLATE/  # Bug report & feature request forms + security redirect
-│   └── workflows/       # CI & on-demand multi-platform release workflows
+│   ├── workflows/       # CI & on-demand multi-platform release workflows
+│   └── dependabot.yml   # Automated GitHub Actions dependency updates
 ├── cmd/dendro/          # CLI entry point
 ├── conductor/           # Tracks, product docs, workflow
 ├── docs/assets/         # TUI visual assets (dendro-chat-tui.svg)
 ├── internal/config/     # Configuration & context-budget policy
 ├── internal/evtx/       # Pure-Go offline Windows Event Log (.evtx / BinXml) parser
+├── internal/evtxtest/   # Deterministic synthetic .evtx binary fixture builder for tests
 ├── internal/parser/     # Log parsing logic (JSONL, syslog, access_log, CSV/TSV, logfmt)
 ├── internal/store/      # In‑memory store, gzip adapter & query engine
 ├── internal/schema/     # Schema inference & batched LLM enrichment

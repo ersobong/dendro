@@ -31,7 +31,7 @@
   <rect x="26" y="55" width="98" height="20" rx="4" fill="#C084FC"/>
   <text x="75" y="69" text-anchor="middle" class="mono-sm bold" fill="#0F172A">dendro chat</text>
   <text x="136" y="69" class="mono-sm" fill="#0F172A">
-    <tspan class="bold">Model:</tspan> gpt-4o-mini (64K)  |  <tspan class="bold">stream: on</tspan>  |  4 files · 14,820 records · access_log, evtx, jsonl, gz
+    <tspan class="bold">Model:</tspan> gpt-oss-20b (64K)  |  <tspan class="bold">stream: on</tspan>  |  4 files · 14,820 records · access_log, evtx, jsonl
   </text>
 
   <!-- Zone 2: Conversation Transcript Viewport -->
@@ -46,14 +46,14 @@
 
   <!-- Assistant Header + Live Streaming Badge -->
   <text x="36" y="172" class="mono bold" fill="#4ADE80">Dendro</text>
-  <rect x="102" y="159" width="124" height="17" rx="4" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <rect x="102" y="159" width="136" height="17" rx="4" fill="#1E293B" stroke="#334155" stroke-width="1"/>
   <circle cx="114" cy="167.5" r="3.5" fill="#4ADE80"/>
   <text x="124" y="171.5" class="mono-sm" fill="#94A3B8">SSE stream: on</text>
 
   <!-- Collapsible Tool-Call Trace Cards -->
   <rect x="36" y="184" width="888" height="52" rx="6" fill="#111827" stroke="#334155" stroke-width="1"/>
-  <text x="50" y="205" class="mono-sm" fill="#C084FC">▸ <tspan class="bold" fill="#E5E7EB">query_logs</tspan><tspan fill="#94A3B8">(severity="ERROR", file="nginx-access.log.gz")</tspan> <tspan fill="#4ADE80">→ 24 matches (18ms)</tspan></text>
-  <text x="50" y="225" class="mono-sm" fill="#C084FC">▸ <tspan class="bold" fill="#E5E7EB">get_log_context</tspan><tspan fill="#94A3B8">(utc="2026-03-14T14:22:08Z", window="60s")</tspan> <tspan fill="#4ADE80">→ 3 files correlated</tspan></text>
+  <text x="50" y="205" class="mono-sm" fill="#C084FC">▸ <tspan class="bold" fill="#E5E7EB">query_logs</tspan><tspan fill="#94A3B8">(severities=["ERROR"], file_pattern="nginx-access.log.gz")</tspan> <tspan fill="#4ADE80">→ 24 matches (18ms)</tspan></text>
+  <text x="50" y="225" class="mono-sm" fill="#C084FC">▸ <tspan class="bold" fill="#E5E7EB">get_log_context</tspan><tspan fill="#94A3B8">(timestamp="2026-03-14T14:22:08Z", window="60s")</tspan> <tspan fill="#4ADE80">→ 3 files correlated</tspan></text>
 
   <!-- Structured Assistant Answer with [file:line] Citations -->
   <text x="36" y="258" class="mono bold" fill="#E5E7EB">Root-Cause Timeline (UTC)</text>
@@ -93,8 +93,8 @@
   <!-- Zone 3: Multi-Line Composer & Keybind Footer -->
   <rect x="20" y="500" width="920" height="54" rx="6" fill="#0F172A" stroke="#475569" stroke-width="1.25"/>
   <text x="36" y="523" class="mono" fill="#60A5FA">&gt;</text>
-  <text x="52" y="523" class="mono" fill="#9CA3AF">Ask a follow-up or type /help, /overview, /export...</text>
-  <rect x="466" y="511" width="8" height="15" rx="1" fill="#60A5FA" opacity="0.85"/>
+  <rect x="52" y="511" width="8" height="15" rx="1" fill="#60A5FA" opacity="0.85"/>
+  <text x="64" y="523" class="mono" fill="#9CA3AF">Ask a follow-up or type /help, /overview, /export...</text>
   <text x="36" y="543" class="mono-sm" fill="#64748B">Alt+Enter newline · ↑/↓ history · /model to verify stream: on</text>
 
   <!-- Keybinding Footer Bar (matching FooterBar / FooterKey in styles.go & render.go) -->
