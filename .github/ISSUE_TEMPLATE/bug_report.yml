@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a reproducible bug, parser issue, or crash in dendro.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in `dendro`!
+
+        > **Security Note:** Do **not** report security vulnerabilities in public issues. Please report them privately via [`SECURITY.md`](https://github.com/ersobong/dendro/blob/main/SECURITY.md) or [GitHub Security Advisories](https://github.com/ersobong/dendro/security/advisories/new).
+
+  - type: textarea
+    id: version
+    attributes:
+      label: "`dendro --version --json` output"
+      description: Run `dendro --version --json` (or `dendro version --json`) and paste the JSON output.
+      placeholder: |
+        {
+          "version": "v0.3.0",
+          "build": "local",
+          "commit": "a1b2c3d",
+          "build_date": "2026-03-14T14:00:00Z",
+          "go_version": "go1.26.0"
+        }
+      render: json
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os_arch
+    attributes:
+      label: OS & architecture
+      description: Select the platform where you observed the issue.
+      options:
+        - Linux (amd64)
+        - macOS (arm64 / Apple Silicon)
+        - macOS (amd64 / Intel)
+        - Windows (amd64)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: log_format
+    attributes:
+      label: Log format(s) involved
+      description: Which log format or ingestion path triggered the bug?
+      options:
+        - Apache/Nginx Access Log
+        - CSV / TSV
+        - Gzip (.gz)
+        - JSONL / NDJSON
+        - Syslog (RFC 5424 / 3164)
+        - Windows Event Log (.evtx)
+        - Plain / Logfmt Text
+        - Mixed Directory
+        - N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug description & sanitized reproduction steps
+      description: Describe the issue, the command you ran (e.g., `dendro inspect`, `dendro ask`, `dendro chat`), and a minimal sanitized sample if applicable.
+      placeholder: |
+        1. Run `dendro inspect ./sample.log --no-llm`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect `dendro` to do, and what happened instead?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: sanitization_check
+    attributes:
+      label: Hygiene & sanitization confirmation
+      options:
+        - label: I confirm that this report contains no secrets, API keys, credentials, personal/LAN hostnames, or sensitive production log data.
+          required: true

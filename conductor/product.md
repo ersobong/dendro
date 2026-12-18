@@ -26,6 +26,15 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
     - RFC 3164 (BSD syslog: `Mmm dd hh:mm:ss host app[pid]: message`)
     - RFC 5424 (`<pri>version timestamp host app procid msgid [structured-data] msg`)
     - Common application text logs and `key=value` (logfmt) tails embedded inside syslog/text lines.
+  - **Apache / Nginx Access Logs (`access_log`)**:
+    - Common Log Format (CLF) and Combined Log Format (with optional trailing `referer`, `user_agent`, and Nginx/proxy key-value extensions).
+    - Maps HTTP status codes to canonical severity (`5xx` → `ERROR`, `4xx` → `WARN`, `1xx–3xx` → `INFO`) and extracts `remote_ip`, `ident`, `auth_user`, `method`, `path`, `protocol`, `status`, `bytes`, `referer`, and `user_agent`.
+  - **CSV & TSV Tabular Logs (`csv`, `tsv`)**:
+    - Auto-detected via extension or delimited header sniffing using Go stdlib `encoding/csv` (with `LazyQuotes` tolerance).
+    - Uses row 1 as column headers while preserving 1-based file line numbers (`[events.csv:2]`), mapping common timestamp, severity, service, host, PID, and message columns plus all dynamic fields.
+  - **Transparent Gzip (`.gz`) Ingestion**:
+    - Detected via the 2-byte gzip magic header (`0x1f 0x8b`) before binary classification for single `.gz` files and mixed directories (`*.log.gz`, `*.jsonl.gz`, `*.csv.gz`).
+    - Supports multi-stream concatenated gzip archives (`Multistream(true)`), enforces a 256 MiB per-file uncompressed cap (bomb guard), salvages partial valid lines with non-fatal warnings on truncated/corrupt streams, and preserves `[file.gz:line]` citations.
   - **Native Offline Windows Event Logs (`.evtx`)**:
     - Pure-Go, stdlib-only `[MS-EVEN6]` binary and `BinXml` parser (`internal/evtx`) running on both Linux and Windows (`CGO_ENABLED=0`, zero third-party dependencies).
     - Extracts `System`, `EventData`, and `UserData` fields (including `event_id`, `event_record_id`, `channel`, `keywords` decoded to `Audit Failure`/`Audit Success`, and structured event parameters), normalizes `FILETIME` / `SystemTime` timestamps to UTC, salvages valid records from corrupt/truncated chunks, and indexes records with `os.File.ReadAt` for cross-file timeline correlation.
@@ -71,7 +80,7 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
 - **Interactive Chat TUI (`dendro chat <path>`)**:
   - Automatically launches a full-screen 3-zone Bubble Tea TUI (`internal/tui`) on interactive TTYs:
     - **Pinned status bar**: Target path, file/line counts, detected formats, active model, context window, and turn count.
-    - **Scrollable transcript viewport**: Markdown rendering with `[file:line]` citation highlighting, live spinner + streaming `AgentEvent` activity during turns, and `Ctrl+T` collapsible tool-call trace cards.
+    - **Scrollable transcript viewport**: Markdown rendering with `[file:line]` citation highlighting, configurable token-by-token SSE streaming (`--stream` enabled by default, `--no-stream` opt-out, automatic non-SSE JSON fallback, and `stream: on/off` indicator in `/model`), live spinner + `AgentEvent` activity during turns, and `Ctrl+T` collapsible tool-call trace cards.
     - **Multi-line composer & keybind footer**: Supports `Enter` submit, `Alt+Enter`/`Shift+Enter` newline, `↑`/`↓` prompt history, `Ctrl+C` turn cancellation without exiting, `Ctrl+D` quit, and `?` help overlay.
   - **Toggleable Tabbed Inspector Overlay (`Tab` / `F2`)**: Inspect **Overview**, **Files**, and **Schema** tabs mid-session without losing transcript scroll position.
   - **Non-TTY & `--plain` Fallback**: Automatically falls back to a line-based REPL when stdin/stdout is not a TTY or when `--plain` is passed (`dendro chat <path> --plain`) for piped/scripted workflows.
@@ -86,7 +95,7 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
   - Context Window: `0` (auto-detect via `/v1/models`, `/props`, `/api/show`, falling back to `8192` for `granite`/`3b`/`7b`/`8b`/`mini`/`phi` and `65536` otherwise)
 - **Universal Compatibility & Local Overrides**:
   - Supports **8K to 64K+ context windows** (including 3B–8B models such as **IBM Granite 4.2 8B / 3B**) via `--context-window`, `DENDRO_CONTEXT_WINDOW` / `OPENAI_CONTEXT_WINDOW`, `.dendro.json` `"context_window"`, or automatic provider detection.
-  - Configurable via a local configuration file (e.g., `.dendro.json` / `~/.config/dendro/config.json`, gitignored in the workspace for machine-specific endpoints), environment variables (`DENDRO_BASE_URL`, `DENDRO_MODEL`, `DENDRO_API_KEY`, `DENDRO_CONTEXT_WINDOW` or standard `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_CONTEXT_WINDOW`), or CLI flags (`--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--context-window`) so it works seamlessly with any OpenAI-compatible local or cloud server.
+  - Configurable via a local configuration file (e.g., `.dendro.json` / `~/.config/dendro/config.json`, gitignored in the workspace for machine-specific endpoints; supports `"stream": true|false`), environment variables (`DENDRO_BASE_URL`, `DENDRO_MODEL`, `DENDRO_API_KEY`, `DENDRO_CONTEXT_WINDOW`, `DENDRO_STREAM` or standard `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_CONTEXT_WINDOW`), or CLI flags (`--config`, `--base-url`, `--model`, `--api-key`, `--timeout`, `--context-window`, `--stream`, `--no-stream`) so it works seamlessly with any OpenAI-compatible local or cloud server.
 
 ---
 
@@ -108,9 +117,9 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
 ---
 
 ## 6. Contributing & Community
-- All contributions welcome! Please open issues or PRs.
-- Follow the coding standards and tests as described in the repository.
-- Documentation updates are appreciated.
+- All contributions welcome! Please use the structured GitHub Issue Forms (`.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/ISSUE_TEMPLATE/feature_request.yml`) or open a Pull Request.
+- Community participation is governed by the Contributor Covenant v2.1 (`CODE_OF_CONDUCT.md`); security vulnerabilities must be reported privately per `SECURITY.md`.
+- Follow the coding standards, `gofmt -s`, `go vet`, and `CGO_ENABLED=0` test gates described in `CONTRIBUTING.md`.
 
 ---
 
