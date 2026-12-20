@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/ersobong/dendro/internal/agent"
+	"github.com/ersobong/dendro/internal/config"
 	"github.com/ersobong/dendro/internal/evtxtest"
 	"github.com/ersobong/dendro/internal/llm"
 	"github.com/ersobong/dendro/internal/parser"
@@ -835,4 +836,329 @@ func TestStreamAndNoStreamCLIFlags(t *testing.T) {
 	if sawStreamTrue.Load() {
 		t.Fatal("expected plain REPL chat to use non-streaming ChatCompletion (req.Stream=false)")
 	}
+}
+
+func clearInitProviderEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"DENDRO_BASE_URL", "OPENAI_BASE_URL",
+		"DENDRO_MODEL", "OPENAI_MODEL",
+		"DENDRO_API_KEY", "OPENAI_API_KEY",
+		"DENDRO_TIMEOUT_SECONDS", "DENDRO_MAX_TURNS",
+		"DENDRO_CONTEXT_WINDOW", "OPENAI_CONTEXT_WINDOW",
+		"DENDRO_STREAM",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestInitCommand(t *testing.T) {
+	t.Run("interactive_discovery_numbered_selection_and_local_write", func(t *testing.T) {
+		clearInitProviderEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/models" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"llama3.2:latest","context_length":8192},{"id":"qwen2.5-coder:7b"}]}`)
+		}))
+		defer srv.Close()
+
+		// Enter base URL, then select model 2.
+		stdin := strings.NewReader(srv.URL + "/\n2\n")
+		out, errOut, err := runCLI(t, []string{"init", "--local"}, stdin)
+		if err != nil {
+			t.Fatalf("init --local failed: %v (stderr=%q)", err, errOut)
+		}
+		if errOut != "" {
+			t.Fatalf("unexpected stderr: %q", errOut)
+		}
+		for _, want := range []string{
+			"Ollama:",
+			"Foundry Local:",
+			"1. llama3.2:latest (context_window: 8192)",
+			"2. qwen2.5-coder:7b",
+			"qwen2.5-coder:7b",
+			"Next step: dendro chat <path>",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("init output missing %q:\n%s", want, out)
+			}
+		}
+
+		localCfgPath := filepath.Join(workDir, ".dendro.json")
+		raw, err := os.ReadFile(localCfgPath)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", localCfgPath, err)
+		}
+		var fc config.FileConfig
+		if err := json.Unmarshal(raw, &fc); err != nil {
+			t.Fatalf("invalid written JSON: %v\n%s", err, string(raw))
+		}
+		if fc.BaseURL != srv.URL || fc.Model != "qwen2.5-coder:7b" || fc.APIKey != config.DefaultAPIKey {
+			t.Fatalf("unexpected written FileConfig: %+v", fc)
+		}
+		if fc.Stream == nil || !*fc.Stream {
+			t.Fatalf("expected stream=true by default, got %v", fc.Stream)
+		}
+	})
+
+	t.Run("interactive_config_flag_and_custom_model_and_overwrite_prompt", func(t *testing.T) {
+		clearInitProviderEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		cfgPath := filepath.Join(t.TempDir(), "nested", "custom.json")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+		}))
+		defer srv.Close()
+
+		// Write custom model name via interactive prompt.
+		out, errOut, err := runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("custom-model-v1\n"))
+		if err != nil {
+			t.Fatalf("init --config failed: %v (stderr=%q)", err, errOut)
+		}
+		if !strings.Contains(out, "custom-model-v1") {
+			t.Fatalf("expected custom model in output: %s", out)
+		}
+
+		// Decline overwrite -> aborts cleanly and keeps original content.
+		out, _, err = runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("1\nn\n"))
+		if err != nil {
+			t.Fatalf("expected clean abort when overwrite declined, got %v", err)
+		}
+		if !strings.Contains(out, "Aborted") {
+			t.Fatalf("expected Aborted message, got %s", out)
+		}
+		raw, _ := os.ReadFile(cfgPath)
+		if !strings.Contains(string(raw), "custom-model-v1") {
+			t.Fatalf("expected original config to remain unchanged, got %s", string(raw))
+		}
+
+		// Accept overwrite -> updates model.
+		_, _, err = runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("1\ny\n"))
+		if err != nil {
+			t.Fatalf("expected accepted overwrite to succeed, got %v", err)
+		}
+		raw, _ = os.ReadFile(cfgPath)
+		if !strings.Contains(string(raw), `"model": "m1"`) {
+			t.Fatalf("expected overwritten config with m1, got %s", string(raw))
+		}
+	})
+
+	t.Run("yes_mode_picks_first_model_and_enforces_force_and_repairs_malformed_config", func(t *testing.T) {
+		clearInitProviderEnv(t)
+		t.Setenv("HOME", t.TempDir())
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"first-model"},{"id":"second-model"}]}`)
+		}))
+		defer srv.Close()
+
+		// Malformed pre-existing .dendro.json must not block init.
+		localCfgPath := filepath.Join(workDir, ".dendro.json")
+		if err := os.WriteFile(localCfgPath, []byte(`{malformed json`), 0o600); err != nil {
+			t.Fatalf("write malformed config: %v", err)
+		}
+
+		// Without --force, --yes must fail with guidance.
+		_, _, err := runCLI(t, []string{"init", "--local", "--yes", "--base-url", srv.URL}, nil)
+		if err == nil || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("expected --force error on existing file in --yes mode, got %v", err)
+		}
+
+		// With --force, --yes succeeds and repairs malformed .dendro.json.
+		out, errOut, err := runCLI(t, []string{
+			"init", "--local", "--yes", "--force",
+			"--base-url", srv.URL + "/",
+			"--no-stream",
+			"--timeout", "45s",
+			"--max-turns", "6",
+			"--context-window", "8192",
+		}, nil)
+		if err != nil {
+			t.Fatalf("init --yes --force failed: %v (stderr=%q)", err, errOut)
+		}
+		if errOut != "" {
+			t.Fatalf("unexpected stderr: %q", errOut)
+		}
+		if !strings.Contains(out, "first-model") {
+			t.Fatalf("expected first-model in output: %s", out)
+		}
+
+		cfg, err := config.LoadFromDir(workDir, config.FlagOverrides{})
+		if err != nil {
+			t.Fatalf("LoadFromDir after repair failed: %v", err)
+		}
+		if cfg.BaseURL != srv.URL || cfg.Model != "first-model" || cfg.Stream || cfg.Timeout.Seconds() != 45 || cfg.MaxTurns != 6 || cfg.ContextWindow != 8192 {
+			t.Fatalf("unexpected repaired config: %+v", cfg)
+		}
+	})
+
+	t.Run("loopback_vs_non_loopback_api_key_security_and_json_redaction", func(t *testing.T) {
+		// Verify isLoopbackURL directly.
+		for _, tc := range []struct {
+			url  string
+			want bool
+		}{
+			{"http://localhost:11434/v1", true},
+			{"http://127.0.0.1:1234/v1", true},
+			{"http://[::1]:8080/v1", true},
+			{"https://api.openai.com/v1", false},
+			{"http://192.0.2.10:8080/v1", false},
+		} {
+			if got := isLoopbackURL(tc.url); got != tc.want {
+				t.Fatalf("isLoopbackURL(%q) = %v, want %v", tc.url, got, tc.want)
+			}
+		}
+
+		origCheck := checkLoopbackURL
+		checkLoopbackURL = func(string) bool { return false }
+		t.Cleanup(func() { checkLoopbackURL = origCheck })
+
+		var sawAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"remote-model"}]}`)
+		}))
+		defer srv.Close()
+
+		// 1. --yes mode with DENDRO_API_KEY env var on remote host:
+		// uses env key for /models auth, MUST NOT write env key to plaintext JSON.
+		clearInitProviderEnv(t)
+		t.Setenv("DENDRO_API_KEY", "env-secret-do-not-write")
+		cfgEnvPath := filepath.Join(t.TempDir(), "remote-env.json")
+		out, errOut, err := runCLI(t, []string{"init", "--config", cfgEnvPath, "--yes", "--json", "--base-url", srv.URL}, nil)
+		if err != nil {
+			t.Fatalf("init remote env --yes --json failed: %v (stderr=%q)", err, errOut)
+		}
+		if sawAuth != "Bearer env-secret-do-not-write" {
+			t.Fatalf("expected env key sent to /models, got %q", sawAuth)
+		}
+		raw, err := os.ReadFile(cfgEnvPath)
+		if err != nil {
+			t.Fatalf("read remote-env.json: %v", err)
+		}
+		if strings.Contains(string(raw), "env-secret-do-not-write") || strings.Contains(string(raw), `"api_key"`) {
+			t.Fatalf("env API key leaked into config JSON:\n%s", string(raw))
+		}
+		if strings.Contains(out, "env-secret-do-not-write") {
+			t.Fatalf("env API key leaked into --json stdout:\n%s", out)
+		}
+
+		// 2. --yes mode with explicit --api-key on remote host:
+		// writes key to file (0600) AND redacts api_key in --json stdout.
+		clearInitProviderEnv(t)
+		cfgFlagPath := filepath.Join(t.TempDir(), "remote-flag.json")
+		out, errOut, err = runCLI(t, []string{"init", "--config", cfgFlagPath, "--yes", "--json", "--base-url", srv.URL, "--api-key", "explicit-secret-key"}, nil)
+		if err != nil {
+			t.Fatalf("init remote --api-key --yes --json failed: %v (stderr=%q)", err, errOut)
+		}
+		if strings.Contains(out, "explicit-secret-key") {
+			t.Fatalf("explicit API key leaked into --json stdout:\n%s", out)
+		}
+		var parsed initJSONOutput
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("unmarshal init --json failed: %v\n%s", err, out)
+		}
+		if parsed.APIKey != "[REDACTED]" || parsed.Model != "remote-model" {
+			t.Fatalf("expected redacted api_key in --json output, got %+v", parsed)
+		}
+		raw, _ = os.ReadFile(cfgFlagPath)
+		if !strings.Contains(string(raw), "explicit-secret-key") {
+			t.Fatalf("expected explicit --api-key written to file, got %s", string(raw))
+		}
+
+		// 3. Interactive mode on remote host: prompts for key, warns on plaintext, and omits when user accepts default [Y/n].
+		clearInitProviderEnv(t)
+		cfgInteractivePath := filepath.Join(t.TempDir(), "remote-interactive.json")
+		out, _, err = runCLI(t, []string{"init", "--config", cfgInteractivePath, "--base-url", srv.URL}, strings.NewReader("interactive-secret\n1\ny\n"))
+		if err != nil {
+			t.Fatalf("init interactive remote failed: %v", err)
+		}
+		if !strings.Contains(out, "Warning: storing an API key in plaintext on disk is discouraged") {
+			t.Fatalf("expected plaintext API key warning, got:\n%s", out)
+		}
+		raw, _ = os.ReadFile(cfgInteractivePath)
+		if strings.Contains(string(raw), "interactive-secret") {
+			t.Fatalf("expected api_key omitted when user chose to omit, got:\n%s", string(raw))
+		}
+	})
+
+	t.Run("http_401_and_invalid_url_and_empty_models_and_model_warning", func(t *testing.T) {
+		clearInitProviderEnv(t)
+		t.Setenv("HOME", t.TempDir())
+
+		// 1. HTTP 401 actionable error.
+		srv401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, "unauthorized")
+		}))
+		defer srv401.Close()
+
+		_, _, err := runCLI(t, []string{"init", "--yes", "--base-url", srv401.URL}, nil)
+		if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "--api-key") || !strings.Contains(err.Error(), "DENDRO_API_KEY") {
+			t.Fatalf("expected actionable 401 error, got %v", err)
+		}
+
+		// 2. Invalid URL rejection.
+		for _, badURL := range []string{"ftp://localhost:11434/v1", "not-a-url", "http:///v1", "   "} {
+			_, _, err := runCLI(t, []string{"init", "--yes", "--base-url", badURL}, nil)
+			if err == nil {
+				t.Fatalf("expected invalid URL error for %q", badURL)
+			}
+		}
+
+		// 3. Empty /models list: --yes fails clearly, interactive falls back to manual model prompt.
+		srvEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[]}`)
+		}))
+		defer srvEmpty.Close()
+
+		_, _, err = runCLI(t, []string{"init", "--yes", "--base-url", srvEmpty.URL}, nil)
+		if err == nil || !strings.Contains(err.Error(), "no models returned") {
+			t.Fatalf("expected empty models error in --yes mode, got %v", err)
+		}
+
+		manualPath := filepath.Join(t.TempDir(), "manual.json")
+		out, _, err := runCLI(t, []string{"init", "--config", manualPath, "--base-url", srvEmpty.URL}, strings.NewReader("phi-4-mini\n"))
+		if err != nil {
+			t.Fatalf("expected interactive manual model fallback to succeed, got %v", err)
+		}
+		if !strings.Contains(out, "phi-4-mini") {
+			t.Fatalf("expected phi-4-mini in output: %s", out)
+		}
+
+		// 4. --model override not in discovered list warns on stderr without failing.
+		srvModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"known-model"}]}`)
+		}))
+		defer srvModels.Close()
+
+		overridePath := filepath.Join(t.TempDir(), "override.json")
+		_, errOut, err := runCLI(t, []string{"init", "--config", overridePath, "--yes", "--base-url", srvModels.URL, "--model", "unlisted-model"}, nil)
+		if err != nil {
+			t.Fatalf("expected --model override to succeed, got %v", err)
+		}
+		if !strings.Contains(errOut, "warning:") || !strings.Contains(errOut, "unlisted-model") {
+			t.Fatalf("expected non-fatal warning on stderr for unlisted --model, got %q", errOut)
+		}
+
+		// 5. init-only flags rejected on other commands.
+		if _, _, err := runCLI(t, []string{"inspect", "../../testdata/mixed", "--no-llm", "--local"}, nil); err == nil {
+			t.Fatal("expected error when passing --local to inspect")
+		}
+	})
 }

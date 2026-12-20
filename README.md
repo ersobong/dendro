@@ -42,6 +42,9 @@ Point `dendro` at a single log file or a directory of mixed logs and it automati
 ## CLI Commands
 
 ```bash
+# Configure an LLM endpoint & model interactively (or with --yes)
+$ dendro init [--local] [--yes] [--force]
+
 # Inspect logs – deterministic, no LLM
 $ dendro inspect <path> [--no-llm] [--json]
 
@@ -53,7 +56,7 @@ $ dendro chat <path> [--context-window 8192] [--plain] [--no-stream]
 # Slash commands: /overview, /files, /schema, /model, /version, /export [--clean] [path], /reset, /clear (TUI), /help, /quit (/exit)
 ```
 
-All CLI commands (`inspect`, `ask`, `chat`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/evtxtest`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/transcript`, `internal/tui`, `internal/cli`, and `testdata/`) are complete. The `--no-llm` flag makes inspection fully offline, and `--plain` forces the classic line-based REPL.
+All CLI commands (`init`, `inspect`, `ask`, `chat`, `version`) and packages (`cmd/dendro`, `internal/config`, `internal/evtx`, `internal/evtxtest`, `internal/parser`, `internal/store`, `internal/llm`, `internal/schema`, `internal/agent`, `internal/transcript`, `internal/tui`, `internal/cli`, and `testdata/`) are complete. The `--no-llm` flag makes inspection fully offline, and `--plain` forces the classic line-based REPL.
 
 ### Chat TUI Keybindings
 
@@ -108,6 +111,28 @@ $lines = Get-WinEvent -Path .\Security.evtx | ForEach-Object { [pscustomobject]@
 Then run `dendro inspect`, `dendro ask`, or `dendro chat` directly on the `.evtx` file, exported `.jsonl` file, or mixed directory.
 
 ## Configuration & Precedence
+
+Run `dendro init` for guided setup (writes `~/.config/dendro/config.json` globally or `./.dendro.json` with `--local`, using `0600` file permissions), or use `--yes` for one-line provider configuration:
+
+```bash
+# Interactive setup wizard (discovers models from <base_url>/models)
+$ dendro init
+
+# Ollama (local default)
+$ dendro init --yes --base-url http://localhost:11434/v1
+
+# Microsoft Foundry Local (check port via `foundry service status`, e.g. with phi-4-mini)
+$ dendro init --yes --base-url http://127.0.0.1:<port>/v1 --model phi-4-mini
+
+# LM Studio
+$ dendro init --yes --base-url http://localhost:1234/v1
+
+# llama.cpp (llama-server)
+$ dendro init --yes --base-url http://localhost:8080/v1
+
+# OpenAI or remote endpoint (reads DENDRO_API_KEY at runtime without saving plaintext key)
+$ DENDRO_API_KEY=sk-... dendro init --yes --base-url https://api.openai.com/v1
+```
 
 Dendro resolves configuration in the following order (highest precedence last):
 
@@ -168,7 +193,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 ├── internal/agent/      # Investigation agent, compaction & tool parser
 ├── internal/transcript/ # Session recorder & Markdown transcript exporter
 ├── internal/tui/        # Bubble Tea 3-zone chat TUI, Markdown renderer & Inspector overlay
-├── internal/cli/        # CLI subcommands, 3-layer versioning (VERSION), TTY detection & --plain REPL fallback
+├── internal/cli/        # CLI subcommands (init, inspect, ask, chat, version), 3-layer versioning, TTY detection & --plain REPL fallback
 ├── testdata/            # Sample logs for tests
 ├── CODE_OF_CONDUCT.md   # Contributor Covenant v2.1
 ├── CONTRIBUTING.md
@@ -179,7 +204,7 @@ Dendro resolves configuration in the following order (highest precedence last):
 └── go.mod
 ```
 
-> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), Track 006 (Modern Chat TUI & Markdown Transcript Export), Track 007 (Standard Go Versioning, Branch Metadata & Public Module Path), and Track 008 (Access Logs, CSV/TSV, Transparent `.gz` Ingestion, Configurable TUI SSE Streaming & OSS Community Polish) are complete.
+> **Status**: Track 001 (Core Engine), Track 002 (Small LLM & 8K Context Window Support), Track 003 (GitHub Actions CI & On-Demand Release Pipeline), Track 004 (Offline Windows Event Log (`.evtx`) Support), Track 005 (Open-Source GitHub Security Policy & Workflow Hygiene), Track 006 (Modern Chat TUI & Markdown Transcript Export), Track 007 (Standard Go Versioning, Branch Metadata & Public Module Path), Track 008 (Access Logs, CSV/TSV, Transparent `.gz` Ingestion, Configurable TUI SSE Streaming & OSS Community Polish), and Track 009 (`dendro init` Interactive & Scriptable Configuration Setup) are complete.
 
 ### Build, Format, Vet, Test
 
@@ -200,6 +225,7 @@ $ make build
 $ go build -o bin/dendro ./cmd/dendro
 
 # Quickstart examples against testdata/mixed
+$ ./bin/dendro init --local --yes   # optional: discover model and write ./.dendro.json
 $ ./bin/dendro inspect testdata/mixed --no-llm
 $ ./bin/dendro inspect testdata/mixed
 $ ./bin/dendro ask testdata/mixed "Which trace_id experienced an upstream error or timeout, and what happened across the logs?"

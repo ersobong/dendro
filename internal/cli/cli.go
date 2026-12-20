@@ -43,10 +43,14 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 	var overrides config.FlagOverrides
 	var showVersion bool
+	var initOpts initOptions
 	fs := flag.NewFlagSet("dendro", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	config.BindFlags(fs, &overrides)
 	fs.BoolVar(&showVersion, "version", false, "Show version")
+	fs.BoolVar(&initOpts.Local, "local", false, "Write configuration to ./.dendro.json instead of global config")
+	fs.BoolVar(&initOpts.Yes, "yes", false, "Accept defaults and pick the first discovered model without prompting")
+	fs.BoolVar(&initOpts.Force, "force", false, "Overwrite an existing configuration file without prompting")
 	if err := fs.Parse(flags); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stdout, usage())
@@ -65,7 +69,13 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return nil
 		case "version":
 			return writeVersion(stdout, overrides.JSONOutput)
+		case "init":
+			return runInit(ctx, pos, overrides, initOpts, stdin, stdout, stderr)
 		}
+	}
+
+	if initOpts.Local || initOpts.Yes || initOpts.Force {
+		return errors.New("--local, --yes, and --force can only be used with 'init'")
 	}
 
 	cfg, err := config.Load(overrides)
@@ -138,6 +148,7 @@ func usage() string {
 	return `Usage: dendro <command> [options] [args]
 
 Commands:
+  init [--local] [--yes] [--force]   Discover LLM models and write a config file
   inspect <path> [--no-llm] [--json]   Inspect log dataset at <path>
   ask <path> <question> [--json]       Ask a question about logs at <path>
   chat <path> [--plain] [--stream|--no-stream]
@@ -146,6 +157,9 @@ Commands:
 
 Options:
   --config <path>      Path to JSON configuration file
+  --local              Write ./.dendro.json instead of global config (init only)
+  --yes                Non-interactive setup using defaults & first model (init only)
+  --force              Overwrite existing configuration file (init only)
   --base-url <url>     Base URL for LLM API
   --model <model>      LLM model identifier
   --api-key <key>      API key for LLM API

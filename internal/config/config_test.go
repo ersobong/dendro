@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -717,5 +718,123 @@ func TestStreamConfigPrecedence(t *testing.T) {
 		if gotCfg.Stream != tc.want {
 			t.Fatalf("args %v: got Stream=%v, want %v", tc.args, gotCfg.Stream, tc.want)
 		}
+	}
+}
+
+func TestConfigPathsAndWriteFileRoundTrip(t *testing.T) {
+	clearProviderEnv(t)
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	globalPath, err := DefaultGlobalConfigPath()
+	if err != nil {
+		t.Fatalf("DefaultGlobalConfigPath failed: %v", err)
+	}
+	wantGlobal := filepath.Join(homeDir, ".config", "dendro", "config.json")
+	if globalPath != wantGlobal {
+		t.Fatalf("DefaultGlobalConfigPath = %q, want %q", globalPath, wantGlobal)
+	}
+
+	workDir := t.TempDir()
+	localPath := LocalConfigPath(workDir)
+	wantLocal := filepath.Join(workDir, ".dendro.json")
+	if localPath != wantLocal {
+		t.Fatalf("LocalConfigPath = %q, want %q", localPath, wantLocal)
+	}
+
+	streamFalse := false
+	fc := FileConfig{
+		BaseURL:        "http://127.0.0.1:8080/v1/",
+		Model:          "phi-4-mini",
+		APIKey:         "secret-roundtrip-key",
+		TimeoutSeconds: 45,
+		MaxTurns:       8,
+		ContextWindow:  16384,
+		Stream:         &streamFalse,
+	}
+	if err := WriteFile(globalPath, fc); err != nil {
+		t.Fatalf("WriteFile(globalPath) failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(globalPath)
+	if err != nil {
+		t.Fatalf("ReadFile(globalPath) failed: %v", err)
+	}
+	if !strings.HasSuffix(string(raw), "\n") {
+		t.Fatalf("expected trailing newline in written config JSON: %q", string(raw))
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(globalPath)
+		if err != nil {
+			t.Fatalf("Stat(globalPath) failed: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 permissions on config file, got %04o", perm)
+		}
+		dirInfo, err := os.Stat(filepath.Dir(globalPath))
+		if err != nil {
+			t.Fatalf("Stat(parent dir) failed: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected 0700 permissions on config dir, got %04o", perm)
+		}
+	}
+
+	// LoadFromDir from an empty workDir should resolve DefaultGlobalConfigPath.
+	cfg, err := LoadFromDir(workDir, FlagOverrides{})
+	if err != nil {
+		t.Fatalf("LoadFromDir failed: %v", err)
+	}
+	if cfg.ConfigPath != globalPath {
+		t.Fatalf("ConfigPath = %q, want %q", cfg.ConfigPath, globalPath)
+	}
+	if cfg.BaseURL != "http://127.0.0.1:8080/v1" ||
+		cfg.Model != "phi-4-mini" ||
+		cfg.APIKey != "secret-roundtrip-key" ||
+		cfg.Timeout != 45*time.Second ||
+		cfg.MaxTurns != 8 ||
+		cfg.ContextWindow != 16384 ||
+		cfg.Stream {
+		t.Fatalf("round-trip LoadFromDir mismatch: %+v", cfg)
+	}
+
+	// Optional unset fields stay omitted via omitempty.
+	minimalPath := filepath.Join(t.TempDir(), "minimal.json")
+	if err := WriteFile(minimalPath, FileConfig{BaseURL: "http://localhost:11434/v1", Model: "m1"}); err != nil {
+		t.Fatalf("WriteFile(minimalPath) failed: %v", err)
+	}
+	minRaw, err := os.ReadFile(minimalPath)
+	if err != nil {
+		t.Fatalf("ReadFile(minimalPath) failed: %v", err)
+	}
+	for _, omittedKey := range []string{"api_key", "timeout_seconds", "max_turns", "context_window", "stream"} {
+		if strings.Contains(string(minRaw), omittedKey) {
+			t.Fatalf("expected %q to be omitted when unset, got:\n%s", omittedKey, string(minRaw))
+		}
+	}
+}
+
+func TestWriteFileValidationErrors(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		path string
+		fc   FileConfig
+	}{
+		{"empty_path", "   ", FileConfig{BaseURL: "http://localhost:11434/v1"}},
+		{"empty_base_url", filepath.Join(dir, "a.json"), FileConfig{BaseURL: "   "}},
+		{"slash_only_base_url", filepath.Join(dir, "b.json"), FileConfig{BaseURL: "///"}},
+		{"negative_timeout", filepath.Join(dir, "c.json"), FileConfig{BaseURL: "http://localhost:11434/v1", TimeoutSeconds: -1}},
+		{"negative_max_turns", filepath.Join(dir, "d.json"), FileConfig{BaseURL: "http://localhost:11434/v1", MaxTurns: -1}},
+		{"negative_context_window", filepath.Join(dir, "e.json"), FileConfig{BaseURL: "http://localhost:11434/v1", ContextWindow: -10}},
+		{"too_small_context_window", filepath.Join(dir, "f.json"), FileConfig{BaseURL: "http://localhost:11434/v1", ContextWindow: 512}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := WriteFile(tc.path, tc.fc); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
 	}
 }
