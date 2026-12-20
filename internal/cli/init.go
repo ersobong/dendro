@@ -23,8 +23,6 @@ import (
 
 const defaultInitDiscoveryTimeout = 30 * time.Second
 
-var checkLoopbackURL = isLoopbackURL
-
 type initOptions struct {
 	Local bool
 	Yes   bool
@@ -42,7 +40,10 @@ type initJSONOutput struct {
 	ContextWindow  int    `json:"context_window,omitempty"`
 }
 
-func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, initOpts initOptions, stdin io.Reader, stdout, stderr io.Writer) error {
+func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, initOpts initOptions, stdin io.Reader, stdout, stderr io.Writer, loopbackFn func(string) bool) error {
+	if loopbackFn == nil {
+		loopbackFn = isLoopbackURL
+	}
 	if len(pos) > 1 {
 		return fmt.Errorf("init accepts no positional arguments, got %d", len(pos)-1)
 	}
@@ -54,6 +55,9 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 	}
 	if overrides.Timeout < 0 {
 		return fmt.Errorf("invalid --timeout=%s: must be non-negative", overrides.Timeout)
+	}
+	if overrides.Timeout > 0 && overrides.Timeout < time.Second {
+		return fmt.Errorf("invalid --timeout=%s: must be at least 1s", overrides.Timeout)
 	}
 	if overrides.MaxTurns < 0 {
 		return fmt.Errorf("invalid --max-turns=%d: must be non-negative", overrides.MaxTurns)
@@ -90,14 +94,40 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 		promptOut = stderr
 	}
 
+	if exists && !initOpts.Force {
+		overwrite, promptErr := promptYesNo(reader, promptOut, fmt.Sprintf("Config file %s already exists. Overwrite? [y/N]: ", targetPath), false)
+		if promptErr != nil {
+			return promptErr
+		}
+		if !overwrite {
+			if overrides.JSONOutput {
+				abortOut := struct {
+					Aborted bool   `json:"aborted"`
+					Path    string `json:"path"`
+				}{
+					Aborted: true,
+					Path:    targetPath,
+				}
+				b, marshalErr := json.MarshalIndent(abortOut, "", "  ")
+				if marshalErr != nil {
+					return fmt.Errorf("failed to marshal abort JSON: %w", marshalErr)
+				}
+				fmt.Fprintln(stdout, string(b))
+				return nil
+			}
+			fmt.Fprintf(promptOut, "Aborted; existing configuration at %s left unchanged.\n", targetPath)
+			return nil
+		}
+	}
+
 	baseURL, err := resolveInitBaseURL(reader, promptOut, overrides.BaseURL, initOpts.Yes)
 	if err != nil {
 		return err
 	}
 
-	loopback := checkLoopbackURL(baseURL)
+	loopback := loopbackFn(baseURL)
 	flagKey := strings.TrimSpace(overrides.APIKey)
-	envKey := firstNonEmptyEnv("DENDRO_API_KEY", "OPENAI_API_KEY")
+	envKey := config.FirstNonEmptyEnv("DENDRO_API_KEY", "OPENAI_API_KEY")
 
 	runtimeAPIKey := flagKey
 	if runtimeAPIKey == "" {
@@ -154,32 +184,6 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 		return err
 	}
 
-	if exists && !initOpts.Force {
-		overwrite, promptErr := promptYesNo(reader, promptOut, fmt.Sprintf("Overwrite %s? [y/N]: ", targetPath), false)
-		if promptErr != nil {
-			return promptErr
-		}
-		if !overwrite {
-			if overrides.JSONOutput {
-				abortOut := struct {
-					Aborted bool   `json:"aborted"`
-					Path    string `json:"path"`
-				}{
-					Aborted: true,
-					Path:    targetPath,
-				}
-				b, marshalErr := json.MarshalIndent(abortOut, "", "  ")
-				if marshalErr != nil {
-					return fmt.Errorf("failed to marshal abort JSON: %w", marshalErr)
-				}
-				fmt.Fprintln(stdout, string(b))
-				return nil
-			}
-			fmt.Fprintf(promptOut, "Aborted; existing configuration at %s left unchanged.\n", targetPath)
-			return nil
-		}
-	}
-
 	streamVal := config.DefaultStream
 	if overrides.Stream != nil {
 		streamVal = *overrides.Stream
@@ -192,11 +196,7 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 		Stream:  &streamVal,
 	}
 	if overrides.Timeout > 0 {
-		sec := int(overrides.Timeout.Round(time.Second) / time.Second)
-		if sec <= 0 {
-			sec = 1
-		}
-		fc.TimeoutSeconds = sec
+		fc.TimeoutSeconds = int(overrides.Timeout.Round(time.Second) / time.Second)
 	}
 	if overrides.MaxTurns > 0 {
 		fc.MaxTurns = overrides.MaxTurns
@@ -278,7 +278,7 @@ func resolveInitBaseURL(reader *bufio.Reader, promptOut io.Writer, flagBaseURL s
 		if flagBaseURL != "" {
 			return "", errors.New("base_url cannot be empty")
 		}
-		envURL := firstNonEmptyEnv("DENDRO_BASE_URL", "OPENAI_BASE_URL")
+		envURL := config.FirstNonEmptyEnv("DENDRO_BASE_URL", "OPENAI_BASE_URL")
 		if yes {
 			if envURL != "" {
 				raw = envURL
@@ -452,6 +452,9 @@ func promptSecretLine(stdin io.Reader, reader *bufio.Reader, promptOut io.Writer
 		b, err := term.ReadPassword(inFile.Fd())
 		fmt.Fprintln(promptOut)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("interactive input closed (EOF); pass --yes for non-interactive setup")
+			}
 			return "", fmt.Errorf("failed to read input: %w", err)
 		}
 		return strings.TrimSpace(string(b)), nil
@@ -469,37 +472,34 @@ func redactSecret(s, secret string) string {
 func promptLine(reader *bufio.Reader, promptOut io.Writer, prompt string) (string, error) {
 	fmt.Fprint(promptOut, prompt)
 	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", errors.New("interactive input closed (EOF); pass --yes for non-interactive setup")
+			}
+			return strings.TrimSpace(line), nil
+		}
 		return "", fmt.Errorf("failed to read input: %w", err)
 	}
 	return strings.TrimSpace(line), nil
 }
 
 func promptYesNo(reader *bufio.Reader, promptOut io.Writer, prompt string, defaultYes bool) (bool, error) {
-	ans, err := promptLine(reader, promptOut, prompt)
-	if err != nil {
-		return false, err
-	}
-	if ans == "" {
-		return defaultYes, nil
-	}
-	switch strings.ToLower(ans) {
-	case "y", "yes":
-		return true, nil
-	case "n", "no":
-		return false, nil
-	default:
-		return defaultYes, nil
-	}
-}
-
-func firstNonEmptyEnv(keys ...string) string {
-	for _, k := range keys {
-		if val, ok := os.LookupEnv(k); ok {
-			if trimmed := strings.TrimSpace(val); trimmed != "" {
-				return trimmed
-			}
+	for {
+		ans, err := promptLine(reader, promptOut, prompt)
+		if err != nil {
+			return false, err
+		}
+		if ans == "" {
+			return defaultYes, nil
+		}
+		switch strings.ToLower(ans) {
+		case "y", "yes":
+			return true, nil
+		case "n", "no":
+			return false, nil
+		default:
+			fmt.Fprintln(promptOut, "Please answer y or n.")
 		}
 	}
-	return ""
 }

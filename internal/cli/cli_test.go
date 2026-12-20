@@ -32,6 +32,13 @@ func runCLI(t *testing.T, args []string, stdin io.Reader) (string, string, error
 	return outBuf.String(), errBuf.String(), err
 }
 
+func runCLIWithLoopback(t *testing.T, args []string, stdin io.Reader, loopbackFn func(string) bool) (string, string, error) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	err := runWithLoopbackCheck(context.Background(), args, stdin, &outBuf, &errBuf, loopbackFn)
+	return outBuf.String(), errBuf.String(), err
+}
+
 // Test inspect command with no-llm flag and human output
 func TestInspectNoLLMHuman(t *testing.T) {
 	tests := [][]string{{"inspect", "../../testdata/mixed", "--no-llm"}, {"inspect", "--no-llm", "../../testdata/mixed"}}
@@ -913,7 +920,9 @@ func TestInitCommand(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		cfgPath := filepath.Join(t.TempDir(), "nested", "custom.json")
 
+		var modelReqs atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			modelReqs.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
 		}))
@@ -928,33 +937,30 @@ func TestInitCommand(t *testing.T) {
 			t.Fatalf("expected custom model in output: %s", out)
 		}
 
-		// Decline overwrite -> aborts cleanly and keeps original content.
-		out, _, err = runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("1\nn\n"))
+		// Decline overwrite up front (including unrecognized reply re-prompt) -> aborts cleanly BEFORE hitting /models.
+		reqsBeforeAbort := modelReqs.Load()
+		out, _, err = runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("maybe\nn\n"))
 		if err != nil {
 			t.Fatalf("expected clean abort when overwrite declined, got %v", err)
 		}
-		if !strings.Contains(out, "Aborted") {
-			t.Fatalf("expected Aborted message, got %s", out)
+		if !strings.Contains(out, "Please answer y or n.") || !strings.Contains(out, "Aborted") {
+			t.Fatalf("expected re-prompt and Aborted message, got %s", out)
+		}
+		if modelReqs.Load() != reqsBeforeAbort {
+			t.Fatalf("expected early overwrite abort without querying /models (got %d -> %d)", reqsBeforeAbort, modelReqs.Load())
 		}
 		raw, _ := os.ReadFile(cfgPath)
 		if !strings.Contains(string(raw), "custom-model-v1") {
 			t.Fatalf("expected original config to remain unchanged, got %s", string(raw))
 		}
 
-		// Accept overwrite -> updates model.
-		_, _, err = runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("1\ny\n"))
-		if err != nil {
-			t.Fatalf("expected accepted overwrite to succeed, got %v", err)
-		}
-		raw, _ = os.ReadFile(cfgPath)
-		if !strings.Contains(string(raw), `"model": "m1"`) {
-			t.Fatalf("expected overwritten config with m1, got %s", string(raw))
-		}
-
-		// Decline overwrite with --json emits valid JSON with aborted=true on stdout.
-		abortOut, abortErrOut, err := runCLI(t, []string{"init", "--config", cfgPath, "--json", "--base-url", srv.URL}, strings.NewReader("1\nn\n"))
+		// Decline overwrite with --json emits valid JSON with aborted=true on stdout without querying /models.
+		abortOut, abortErrOut, err := runCLI(t, []string{"init", "--config", cfgPath, "--json", "--base-url", srv.URL}, strings.NewReader("n\n"))
 		if err != nil {
 			t.Fatalf("expected clean JSON abort when overwrite declined, got %v (stderr=%q)", err, abortErrOut)
+		}
+		if modelReqs.Load() != reqsBeforeAbort {
+			t.Fatalf("expected early --json overwrite abort without querying /models")
 		}
 		var abortParsed struct {
 			Aborted bool   `json:"aborted"`
@@ -965,6 +971,19 @@ func TestInitCommand(t *testing.T) {
 		}
 		if !abortParsed.Aborted || abortParsed.Path != cfgPath {
 			t.Fatalf("unexpected abort JSON payload: %+v", abortParsed)
+		}
+
+		// Accept overwrite (with unrecognized reply re-prompt first) -> updates model.
+		out, _, err = runCLI(t, []string{"init", "--config", cfgPath, "--base-url", srv.URL}, strings.NewReader("maybe\ny\n1\n"))
+		if err != nil {
+			t.Fatalf("expected accepted overwrite to succeed, got %v", err)
+		}
+		if !strings.Contains(out, "Please answer y or n.") {
+			t.Fatalf("expected re-prompt message, got %s", out)
+		}
+		raw, _ = os.ReadFile(cfgPath)
+		if !strings.Contains(string(raw), `"model": "m1"`) {
+			t.Fatalf("expected overwritten config with m1, got %s", string(raw))
 		}
 	})
 
@@ -1041,9 +1060,7 @@ func TestInitCommand(t *testing.T) {
 			}
 		}
 
-		origCheck := checkLoopbackURL
-		checkLoopbackURL = func(string) bool { return false }
-		t.Cleanup(func() { checkLoopbackURL = origCheck })
+		var nonLoopback = func(string) bool { return false }
 
 		var sawAuth string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1058,7 +1075,7 @@ func TestInitCommand(t *testing.T) {
 		clearInitProviderEnv(t)
 		t.Setenv("DENDRO_API_KEY", "env-secret-do-not-write")
 		cfgEnvPath := filepath.Join(t.TempDir(), "remote-env.json")
-		out, errOut, err := runCLI(t, []string{"init", "--config", cfgEnvPath, "--yes", "--json", "--base-url", srv.URL}, nil)
+		out, errOut, err := runCLIWithLoopback(t, []string{"init", "--config", cfgEnvPath, "--yes", "--json", "--base-url", srv.URL}, nil, nonLoopback)
 		if err != nil {
 			t.Fatalf("init remote env --yes --json failed: %v (stderr=%q)", err, errOut)
 		}
@@ -1080,7 +1097,7 @@ func TestInitCommand(t *testing.T) {
 		// writes key to file (0600) AND redacts api_key in --json stdout.
 		clearInitProviderEnv(t)
 		cfgFlagPath := filepath.Join(t.TempDir(), "remote-flag.json")
-		out, errOut, err = runCLI(t, []string{"init", "--config", cfgFlagPath, "--yes", "--json", "--base-url", srv.URL, "--api-key", "explicit-secret-key"}, nil)
+		out, errOut, err = runCLIWithLoopback(t, []string{"init", "--config", cfgFlagPath, "--yes", "--json", "--base-url", srv.URL, "--api-key", "explicit-secret-key"}, nil, nonLoopback)
 		if err != nil {
 			t.Fatalf("init remote --api-key --yes --json failed: %v (stderr=%q)", err, errOut)
 		}
@@ -1105,7 +1122,7 @@ func TestInitCommand(t *testing.T) {
 		// 3. Interactive mode on remote host: prompts for key, warns on plaintext, and omits when user accepts default [Y/n].
 		clearInitProviderEnv(t)
 		cfgInteractivePath := filepath.Join(t.TempDir(), "remote-interactive.json")
-		out, _, err = runCLI(t, []string{"init", "--config", cfgInteractivePath, "--base-url", srv.URL}, strings.NewReader("interactive-secret\n1\ny\n"))
+		out, _, err = runCLIWithLoopback(t, []string{"init", "--config", cfgInteractivePath, "--base-url", srv.URL}, strings.NewReader("interactive-secret\n1\ny\n"), nonLoopback)
 		if err != nil {
 			t.Fatalf("init interactive remote failed: %v", err)
 		}
@@ -1194,12 +1211,13 @@ func TestInitCommand(t *testing.T) {
 			t.Fatalf("expected non-fatal warning on stderr for unlisted --model, got %q", errOut)
 		}
 
-		// 5. Flag validation: conflicting --local/--config, extra positional arg, --no-llm/--plain, invalid DENDRO_TIMEOUT_SECONDS, and init-only flags on non-init commands.
+		// 5. Flag validation: conflicting --local/--config, extra positional arg, --no-llm/--plain, sub-second --timeout, invalid DENDRO_TIMEOUT_SECONDS, closed stdin EOF, and init-only flags on non-init commands.
 		for _, badArgs := range [][]string{
 			{"init", "--local", "--config", "foo.json"},
 			{"init", "extra"},
 			{"init", "--no-llm"},
 			{"init", "--plain"},
+			{"init", "--timeout", "500ms"},
 			{"inspect", "../../testdata/mixed", "--no-llm", "--local"},
 			{"version", "--local"},
 			{"help", "--yes"},
@@ -1208,6 +1226,14 @@ func TestInitCommand(t *testing.T) {
 			if _, _, err := runCLI(t, badArgs, nil); err == nil {
 				t.Fatalf("expected error for %v, got nil", badArgs)
 			}
+		}
+
+		eofCfgPath := filepath.Join(t.TempDir(), "eof.json")
+		if _, _, err := runCLI(t, []string{"init", "--config", eofCfgPath}, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "EOF") {
+			t.Fatalf("expected EOF error on closed interactive stdin, got %v", err)
+		}
+		if _, statErr := os.Stat(eofCfgPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no file written on closed stdin EOF, statErr=%v", statErr)
 		}
 
 		t.Setenv("DENDRO_TIMEOUT_SECONDS", "not-an-int")

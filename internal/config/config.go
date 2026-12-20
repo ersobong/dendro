@@ -230,7 +230,9 @@ func Load(opts FlagOverrides) (Config, error) {
 	return LoadFromDir(wd, opts)
 }
 
-func firstNonEmptyEnv(keys ...string) string {
+// FirstNonEmptyEnv returns the first non-empty trimmed environment variable
+// value from keys, or "" if none are set.
+func FirstNonEmptyEnv(keys ...string) string {
 	for _, k := range keys {
 		if val, ok := os.LookupEnv(k); ok {
 			if trimmed := strings.TrimSpace(val); trimmed != "" {
@@ -368,13 +370,13 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	}
 
 	// Environment variables (DENDRO_* takes precedence over OPENAI_*).
-	if v := firstNonEmptyEnv("DENDRO_BASE_URL", "OPENAI_BASE_URL"); v != "" {
+	if v := FirstNonEmptyEnv("DENDRO_BASE_URL", "OPENAI_BASE_URL"); v != "" {
 		cfg.BaseURL = v
 	}
-	if v := firstNonEmptyEnv("DENDRO_MODEL", "OPENAI_MODEL"); v != "" {
+	if v := FirstNonEmptyEnv("DENDRO_MODEL", "OPENAI_MODEL"); v != "" {
 		cfg.Model = v
 	}
-	if v := firstNonEmptyEnv("DENDRO_API_KEY", "OPENAI_API_KEY"); v != "" {
+	if v := FirstNonEmptyEnv("DENDRO_API_KEY", "OPENAI_API_KEY"); v != "" {
 		cfg.APIKey = v
 	}
 	if sec, ok, err := parsePositiveIntEnv("DENDRO_TIMEOUT_SECONDS"); err != nil {

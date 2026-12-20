@@ -39,6 +39,10 @@ func writeVersion(stdout io.Writer, jsonOut bool) error {
 
 // Run executes the dendro CLI with the provided arguments and I/O streams.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return runWithLoopbackCheck(ctx, args, stdin, stdout, stderr, isLoopbackURL)
+}
+
+func runWithLoopbackCheck(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, loopbackFn func(string) bool) error {
 	flags, pos := splitFlagsAndArgs(args)
 
 	var overrides config.FlagOverrides
@@ -75,7 +79,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		case "version":
 			return writeVersion(stdout, overrides.JSONOutput)
 		case "init":
-			return runInit(ctx, pos, overrides, initOpts, stdin, stdout, stderr)
+			return runInit(ctx, pos, overrides, initOpts, stdin, stdout, stderr, loopbackFn)
 		}
 	}
 
