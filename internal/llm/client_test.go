@@ -84,6 +84,10 @@ func TestCheckHealth(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error, got nil")
 		}
+		var statusErr *HTTPStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected HTTPStatusError 503, got %v", err)
+		}
 	})
 
 	// 3. Unreachable server
@@ -1081,6 +1085,47 @@ func TestListModels(t *testing.T) {
 		_, err := c.ListModels(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "exceeds 10 MiB limit") {
 			t.Fatalf("expected 10 MiB limit error, got %v", err)
+		}
+	})
+
+	t.Run("trim_skip_empty_and_deduplicate_preserving_first_nonzero_context", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":""},{"id":"   "},{"id":" m1 "},{"id":"m2","context_length":8192},{"id":"m1","max_model_len":16384},{"id":"m1","context_window":32768},{"id":"m2","context_window":4096}]}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{})
+		models, err := c.ListModels(context.Background())
+		if err != nil {
+			t.Fatalf("ListModels deduplicate failed: %v", err)
+		}
+		if len(models) != 2 {
+			t.Fatalf("expected 2 deduplicated models, got %+v", models)
+		}
+		if models[0].ID != "m1" || models[0].ContextWindow != 16384 {
+			t.Fatalf("expected m1 with first non-zero context 16384, got %+v", models[0])
+		}
+		if models[1].ID != "m2" || models[1].ContextWindow != 8192 {
+			t.Fatalf("expected m2 with first non-zero context 8192, got %+v", models[1])
+		}
+	})
+
+	t.Run("http_403_forbidden", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"error":"forbidden"}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{APIKey: "bad-key"})
+		_, err := c.ListModels(context.Background())
+		if err == nil {
+			t.Fatal("expected 403 error, got nil")
+		}
+		var statusErr *HTTPStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected HTTPStatusError 403, got %v", err)
 		}
 	})
 }

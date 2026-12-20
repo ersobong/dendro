@@ -317,10 +317,23 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("list models failed: %w", err)
 	}
 	models := make([]ModelInfo, 0, len(entries))
+	seen := make(map[string]int, len(entries))
 	for _, d := range entries {
+		id := strings.TrimSpace(d.ID)
+		if id == "" {
+			continue
+		}
+		cw := modelContextWindow(d)
+		if idx, ok := seen[id]; ok {
+			if models[idx].ContextWindow == 0 && cw > 0 {
+				models[idx].ContextWindow = cw
+			}
+			continue
+		}
+		seen[id] = len(models)
 		models = append(models, ModelInfo{
-			ID:            d.ID,
-			ContextWindow: modelContextWindow(d),
+			ID:            id,
+			ContextWindow: cw,
 		})
 	}
 	return models, nil

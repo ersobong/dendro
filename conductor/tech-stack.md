@@ -116,7 +116,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  dendro/
  ├── cmd/
  │   └── dendro/
- │       └── main.go              # Entrypoint & CLI subcommand routing (init, inspect, ask, chat, version)
+ │       └── main.go              # Entrypoint (delegates to internal/cli/cli.go)
  ├── conductor/
  │   ├── product.md               # Product vision & requirements
  │   ├── tech-stack.md            # Technical architecture & stack decisions

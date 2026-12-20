@@ -950,6 +950,22 @@ func TestInitCommand(t *testing.T) {
 		if !strings.Contains(string(raw), `"model": "m1"`) {
 			t.Fatalf("expected overwritten config with m1, got %s", string(raw))
 		}
+
+		// Decline overwrite with --json emits valid JSON with aborted=true on stdout.
+		abortOut, abortErrOut, err := runCLI(t, []string{"init", "--config", cfgPath, "--json", "--base-url", srv.URL}, strings.NewReader("1\nn\n"))
+		if err != nil {
+			t.Fatalf("expected clean JSON abort when overwrite declined, got %v (stderr=%q)", err, abortErrOut)
+		}
+		var abortParsed struct {
+			Aborted bool   `json:"aborted"`
+			Path    string `json:"path"`
+		}
+		if err := json.Unmarshal([]byte(abortOut), &abortParsed); err != nil {
+			t.Fatalf("expected valid JSON on --json overwrite abort, got %v\nout=%s", err, abortOut)
+		}
+		if !abortParsed.Aborted || abortParsed.Path != cfgPath {
+			t.Fatalf("unexpected abort JSON payload: %+v", abortParsed)
+		}
 	})
 
 	t.Run("yes_mode_picks_first_model_and_enforces_force_and_repairs_malformed_config", func(t *testing.T) {
@@ -1011,8 +1027,12 @@ func TestInitCommand(t *testing.T) {
 			want bool
 		}{
 			{"http://localhost:11434/v1", true},
+			{"http://LOCALHOST:11434/v1", true},
+			{"http://localhost.:11434/v1", true},
 			{"http://127.0.0.1:1234/v1", true},
+			{"http://127.0.0.2:1234/v1", true},
 			{"http://[::1]:8080/v1", true},
+			{"http://[::ffff:127.0.0.1]:8080/v1", true},
 			{"https://api.openai.com/v1", false},
 			{"http://192.0.2.10:8080/v1", false},
 		} {
@@ -1064,8 +1084,11 @@ func TestInitCommand(t *testing.T) {
 		if err != nil {
 			t.Fatalf("init remote --api-key --yes --json failed: %v (stderr=%q)", err, errOut)
 		}
-		if strings.Contains(out, "explicit-secret-key") {
-			t.Fatalf("explicit API key leaked into --json stdout:\n%s", out)
+		if strings.Contains(out, "explicit-secret-key") || strings.Contains(errOut, "explicit-secret-key") {
+			t.Fatalf("explicit API key leaked into stdout/stderr:\nout=%s\nerr=%s", out, errOut)
+		}
+		if !strings.Contains(errOut, "unencrypted http://") || !strings.Contains(errOut, "plaintext") {
+			t.Fatalf("expected unencrypted http:// and plaintext warnings on stderr, got %q", errOut)
 		}
 		var parsed initJSONOutput
 		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
@@ -1099,20 +1122,35 @@ func TestInitCommand(t *testing.T) {
 		clearInitProviderEnv(t)
 		t.Setenv("HOME", t.TempDir())
 
-		// 1. HTTP 401 actionable error.
-		srv401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusUnauthorized)
-			fmt.Fprint(w, "unauthorized")
-		}))
-		defer srv401.Close()
-
-		_, _, err := runCLI(t, []string{"init", "--yes", "--base-url", srv401.URL}, nil)
-		if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "--api-key") || !strings.Contains(err.Error(), "DENDRO_API_KEY") {
-			t.Fatalf("expected actionable 401 error, got %v", err)
+		// 1. HTTP 401 and HTTP 403 actionable error + runtimeAPIKey redaction.
+		for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			srvAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				fmt.Fprint(w, "rejected key: super-secret-runtime-key")
+			}))
+			_, _, err := runCLI(t, []string{"init", "--yes", "--base-url", srvAuth.URL, "--api-key", "super-secret-runtime-key"}, nil)
+			srvAuth.Close()
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%d", code)) || !strings.Contains(err.Error(), "--api-key") || !strings.Contains(err.Error(), "DENDRO_API_KEY") {
+				t.Fatalf("expected actionable %d error, got %v", code, err)
+			}
+			if strings.Contains(err.Error(), "super-secret-runtime-key") {
+				t.Fatalf("error leaked runtimeAPIKey: %v", err)
+			}
+			if !strings.Contains(err.Error(), "[REDACTED]") {
+				t.Fatalf("expected [REDACTED] in error message, got %v", err)
+			}
 		}
 
-		// 2. Invalid URL rejection.
-		for _, badURL := range []string{"ftp://localhost:11434/v1", "not-a-url", "http:///v1", "   "} {
+		// 2. Invalid URL rejection (including credentials, queries, fragments).
+		for _, badURL := range []string{
+			"ftp://localhost:11434/v1",
+			"not-a-url",
+			"http:///v1",
+			"   ",
+			"https://user:pass@example.com/v1",
+			"https://example.com/v1?api-version=1",
+			"https://example.com/v1#frag",
+		} {
 			_, _, err := runCLI(t, []string{"init", "--yes", "--base-url", badURL}, nil)
 			if err == nil {
 				t.Fatalf("expected invalid URL error for %q", badURL)
@@ -1126,7 +1164,7 @@ func TestInitCommand(t *testing.T) {
 		}))
 		defer srvEmpty.Close()
 
-		_, _, err = runCLI(t, []string{"init", "--yes", "--base-url", srvEmpty.URL}, nil)
+		_, _, err := runCLI(t, []string{"init", "--yes", "--base-url", srvEmpty.URL}, nil)
 		if err == nil || !strings.Contains(err.Error(), "no models returned") {
 			t.Fatalf("expected empty models error in --yes mode, got %v", err)
 		}
@@ -1156,9 +1194,29 @@ func TestInitCommand(t *testing.T) {
 			t.Fatalf("expected non-fatal warning on stderr for unlisted --model, got %q", errOut)
 		}
 
-		// 5. init-only flags rejected on other commands.
-		if _, _, err := runCLI(t, []string{"inspect", "../../testdata/mixed", "--no-llm", "--local"}, nil); err == nil {
-			t.Fatal("expected error when passing --local to inspect")
+		// 5. Flag validation: conflicting --local/--config, extra positional arg, --no-llm/--plain, invalid DENDRO_TIMEOUT_SECONDS, and init-only flags on non-init commands.
+		for _, badArgs := range [][]string{
+			{"init", "--local", "--config", "foo.json"},
+			{"init", "extra"},
+			{"init", "--no-llm"},
+			{"init", "--plain"},
+			{"inspect", "../../testdata/mixed", "--no-llm", "--local"},
+			{"version", "--local"},
+			{"help", "--yes"},
+			{"--version", "--force"},
+		} {
+			if _, _, err := runCLI(t, badArgs, nil); err == nil {
+				t.Fatalf("expected error for %v, got nil", badArgs)
+			}
+		}
+
+		t.Setenv("DENDRO_TIMEOUT_SECONDS", "not-an-int")
+		if _, _, err := runCLI(t, []string{"init", "--config", filepath.Join(t.TempDir(), "bad-timeout.json"), "--yes", "--base-url", srvModels.URL}, nil); err == nil {
+			t.Fatal("expected error for invalid DENDRO_TIMEOUT_SECONDS")
+		}
+		t.Setenv("DENDRO_TIMEOUT_SECONDS", "5")
+		if _, _, err := runCLI(t, []string{"init", "--config", filepath.Join(t.TempDir(), "ok-timeout.json"), "--yes", "--base-url", srvModels.URL}, nil); err != nil {
+			t.Fatalf("expected valid DENDRO_TIMEOUT_SECONDS=5 to succeed, got %v", err)
 		}
 	})
 }

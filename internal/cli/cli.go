@@ -58,6 +58,11 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 		return fmt.Errorf("failed to parse flags: %w", err)
 	}
+	isInitCmd := !showVersion && len(pos) > 0 && strings.ToLower(pos[0]) == "init"
+	if !isInitCmd && (initOpts.Local || initOpts.Yes || initOpts.Force) {
+		return errors.New("--local, --yes, and --force can only be used with 'init'")
+	}
+
 	if showVersion {
 		return writeVersion(stdout, overrides.JSONOutput)
 	}
@@ -72,10 +77,6 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		case "init":
 			return runInit(ctx, pos, overrides, initOpts, stdin, stdout, stderr)
 		}
-	}
-
-	if initOpts.Local || initOpts.Yes || initOpts.Force {
-		return errors.New("--local, --yes, and --force can only be used with 'init'")
 	}
 
 	cfg, err := config.Load(overrides)
@@ -163,7 +164,7 @@ Options:
   --base-url <url>     Base URL for LLM API
   --model <model>      LLM model identifier
   --api-key <key>      API key for LLM API
-  --timeout <seconds>  HTTP timeout for LLM requests
+  --timeout <duration> HTTP timeout for LLM requests (e.g. 45s, 2m)
   --max-turns <n>      Maximum tool-calling turns per query
   --context-window <tokens>  Maximum context window in tokens (0 = auto-detect)
   --no-llm             Disable LLM usage for deterministic-only inspection

@@ -813,6 +813,34 @@ func TestConfigPathsAndWriteFileRoundTrip(t *testing.T) {
 			t.Fatalf("expected %q to be omitted when unset, got:\n%s", omittedKey, string(minRaw))
 		}
 	}
+
+	// Overwriting an existing 0644 file enforces 0600 permissions and leaves no temp files.
+	overwriteDir := t.TempDir()
+	overwritePath := filepath.Join(overwriteDir, ".dendro.json")
+	if err := os.WriteFile(overwritePath, []byte(`{"base_url":"http://old.example/v1"}`), 0o644); err != nil {
+		t.Fatalf("seed overwrite file: %v", err)
+	}
+	if err := WriteFile(overwritePath, FileConfig{BaseURL: "http://localhost:11434/v1", Model: "m2"}); err != nil {
+		t.Fatalf("WriteFile overwrite failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(overwritePath)
+		if err != nil {
+			t.Fatalf("Stat(overwritePath) failed: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 permissions after overwrite, got %04o", perm)
+		}
+	}
+	entries, err := os.ReadDir(overwriteDir)
+	if err != nil {
+		t.Fatalf("ReadDir(overwriteDir) failed: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".dendro-config-") {
+			t.Fatalf("unexpected leftover temp file %q", entry.Name())
+		}
+	}
 }
 
 func TestWriteFileValidationErrors(t *testing.T) {

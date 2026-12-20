@@ -207,20 +207,17 @@ func WriteFile(path string, fc FileConfig) error {
 		_ = tmpFile.Close()
 		return fmt.Errorf("failed to write temporary config file: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to sync temporary config file: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temporary config file: %w", err)
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		// Fallback to direct write if atomic rename is unsupported on the target filesystem.
-		if writeErr := os.WriteFile(targetPath, data, 0o600); writeErr != nil {
-			return fmt.Errorf("failed to write config file %s: %w", targetPath, err)
-		}
-	} else {
-		renamed = true
+		return fmt.Errorf("failed to write config file %s: %w", targetPath, err)
 	}
-	if err := os.Chmod(targetPath, 0o600); err != nil {
-		return fmt.Errorf("failed to set permissions on %s: %w", targetPath, err)
-	}
+	renamed = true
 	return nil
 }
 

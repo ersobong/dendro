@@ -15,9 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/ersobong/dendro/internal/config"
 	"github.com/ersobong/dendro/internal/llm"
 )
+
+const defaultInitDiscoveryTimeout = 30 * time.Second
 
 var checkLoopbackURL = isLoopbackURL
 
@@ -106,7 +110,7 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 			runtimeAPIKey = config.DefaultAPIKey
 		}
 	} else if runtimeAPIKey == "" && !initOpts.Yes {
-		k, readErr := promptLine(reader, promptOut, "API key for remote endpoint (optional, press Enter to skip): ")
+		k, readErr := promptSecretLine(stdin, reader, promptOut, "API key for remote endpoint (optional, press Enter to skip): ")
 		if readErr != nil {
 			return readErr
 		}
@@ -116,9 +120,13 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 		}
 	}
 
-	timeout := overrides.Timeout
-	if timeout <= 0 {
-		timeout = config.DefaultTimeout
+	if !loopback && strings.HasPrefix(strings.ToLower(baseURL), "http://") && runtimeAPIKey != "" {
+		fmt.Fprintf(stderr, "warning: sending Bearer API key over unencrypted http:// to non-loopback endpoint %s\n", baseURL)
+	}
+
+	timeout, err := resolveInitDiscoveryTimeout(overrides.Timeout)
+	if err != nil {
+		return err
 	}
 	client := llm.NewClient(config.Config{
 		BaseURL: baseURL,
@@ -128,11 +136,12 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 
 	models, err := client.ListModels(ctx)
 	if err != nil {
+		safeErr := redactSecret(err.Error(), runtimeAPIKey)
 		var statusErr *llm.HTTPStatusError
 		if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusUnauthorized || statusErr.StatusCode == http.StatusForbidden) {
-			return fmt.Errorf("authentication failed (HTTP %d) querying %s/models: supply a valid API key with --api-key or DENDRO_API_KEY (%w)", statusErr.StatusCode, baseURL, err)
+			return fmt.Errorf("authentication failed (HTTP %d) querying %s/models: supply a valid API key with --api-key or DENDRO_API_KEY (%s)", statusErr.StatusCode, baseURL, safeErr)
 		}
-		return fmt.Errorf("failed to discover models from %s/models: %w", baseURL, err)
+		return fmt.Errorf("failed to discover models from %s/models: %s", baseURL, safeErr)
 	}
 
 	selectedModel, err := selectInitModel(reader, promptOut, stderr, baseURL, overrides.Model, initOpts.Yes, models)
@@ -140,7 +149,7 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 		return err
 	}
 
-	fileAPIKey, err := resolveInitFileAPIKey(reader, promptOut, loopback, initOpts.Yes, flagKey, envKey, runtimeAPIKey, enteredKey)
+	fileAPIKey, err := resolveInitFileAPIKey(reader, promptOut, stderr, loopback, initOpts.Yes, flagKey, envKey, runtimeAPIKey, enteredKey)
 	if err != nil {
 		return err
 	}
@@ -151,6 +160,21 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 			return promptErr
 		}
 		if !overwrite {
+			if overrides.JSONOutput {
+				abortOut := struct {
+					Aborted bool   `json:"aborted"`
+					Path    string `json:"path"`
+				}{
+					Aborted: true,
+					Path:    targetPath,
+				}
+				b, marshalErr := json.MarshalIndent(abortOut, "", "  ")
+				if marshalErr != nil {
+					return fmt.Errorf("failed to marshal abort JSON: %w", marshalErr)
+				}
+				fmt.Fprintln(stdout, string(b))
+				return nil
+			}
 			fmt.Fprintf(promptOut, "Aborted; existing configuration at %s left unchanged.\n", targetPath)
 			return nil
 		}
@@ -215,7 +239,11 @@ func runInit(ctx context.Context, pos []string, overrides config.FlagOverrides, 
 }
 
 func resolveInitTargetPath(configPath string, local bool) (string, error) {
-	if explicit := strings.TrimSpace(configPath); explicit != "" {
+	explicit := strings.TrimSpace(configPath)
+	if local && explicit != "" {
+		return "", errors.New("--local and --config cannot be used together")
+	}
+	if explicit != "" {
 		return explicit, nil
 	}
 	if local {
@@ -226,6 +254,22 @@ func resolveInitTargetPath(configPath string, local bool) (string, error) {
 		return config.LocalConfigPath(wd), nil
 	}
 	return config.DefaultGlobalConfigPath()
+}
+
+func resolveInitDiscoveryTimeout(flagTimeout time.Duration) (time.Duration, error) {
+	if flagTimeout > 0 {
+		return flagTimeout, nil
+	}
+	if val, ok := os.LookupEnv("DENDRO_TIMEOUT_SECONDS"); ok {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			sec, err := strconv.Atoi(trimmed)
+			if err != nil || sec <= 0 {
+				return 0, fmt.Errorf("invalid DENDRO_TIMEOUT_SECONDS=%q: must be a positive integer", val)
+			}
+			return time.Duration(sec) * time.Second, nil
+		}
+	}
+	return defaultInitDiscoveryTimeout, nil
 }
 
 func resolveInitBaseURL(reader *bufio.Reader, promptOut io.Writer, flagBaseURL string, yes bool) (string, error) {
@@ -274,12 +318,18 @@ func validateAndNormalizeBaseURL(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid base URL %q: %w", raw, err)
 	}
+	if u.User != nil {
+		return "", errors.New("invalid base URL: embedded credentials are not allowed; use --api-key or DENDRO_API_KEY")
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("invalid base URL %q: scheme must be http or https", raw)
 	}
 	if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
 		return "", fmt.Errorf("invalid base URL %q: host cannot be empty", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid base URL: query strings and fragments are not supported")
 	}
 	return trimmed, nil
 }
@@ -290,7 +340,7 @@ func isLoopbackURL(rawURL string) bool {
 		return false
 	}
 	host := strings.TrimSpace(u.Hostname())
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -299,7 +349,7 @@ func isLoopbackURL(rawURL string) bool {
 	return false
 }
 
-func resolveInitFileAPIKey(reader *bufio.Reader, promptOut io.Writer, loopback, yes bool, flagKey, envKey, runtimeAPIKey string, enteredKey bool) (string, error) {
+func resolveInitFileAPIKey(reader *bufio.Reader, promptOut, stderr io.Writer, loopback, yes bool, flagKey, envKey, runtimeAPIKey string, enteredKey bool) (string, error) {
 	if loopback {
 		if flagKey != "" {
 			return flagKey, nil
@@ -309,6 +359,9 @@ func resolveInitFileAPIKey(reader *bufio.Reader, promptOut io.Writer, loopback, 
 
 	if yes {
 		// Never copy DENDRO_API_KEY / OPENAI_API_KEY into plaintext JSON for remote endpoints.
+		if flagKey != "" {
+			fmt.Fprintln(stderr, "warning: writing --api-key in plaintext to config file (and CLI flags may be visible in shell history); prefer DENDRO_API_KEY at runtime")
+		}
 		return flagKey, nil
 	}
 
@@ -391,6 +444,26 @@ func selectInitModel(reader *bufio.Reader, promptOut, stderr io.Writer, baseURL,
 		return models[idx-1].ID, nil
 	}
 	return choice, nil
+}
+
+func promptSecretLine(stdin io.Reader, reader *bufio.Reader, promptOut io.Writer, prompt string) (string, error) {
+	if inFile, ok := stdin.(*os.File); ok && term.IsTerminal(inFile.Fd()) {
+		fmt.Fprint(promptOut, prompt)
+		b, err := term.ReadPassword(inFile.Fd())
+		fmt.Fprintln(promptOut)
+		if err != nil {
+			return "", fmt.Errorf("failed to read input: %w", err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	return promptLine(reader, promptOut, prompt)
+}
+
+func redactSecret(s, secret string) string {
+	if secret == "" || secret == config.DefaultAPIKey {
+		return s
+	}
+	return strings.ReplaceAll(s, secret, "[REDACTED]")
 }
 
 func promptLine(reader *bufio.Reader, promptOut io.Writer, prompt string) (string, error) {
