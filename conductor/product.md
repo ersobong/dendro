@@ -87,7 +87,10 @@ The tool allows engineers, SREs, and operators to point at a single log file or 
   - **Slash Commands**: `/overview`, `/files`, `/schema`, `/model`, `/version`, `/export [--clean] [path]`, `/reset`, `/clear`, `/help`, `/quit` (`/exit`).
   - **Markdown Transcript Export (`Ctrl+E` or `/export [--clean] [path]`)**: Powered by `internal/transcript`, writes a self-contained Markdown report containing session metadata, Q&A turns, and collapsible `<details>` tool-call traces by default (`--clean` omits tool traces).
 
-### 3.6 OpenAI-Compatible Provider Configuration
+### 3.6 OpenAI-Compatible Provider Configuration & Onboarding (`dendro init`)
+- **Interactive & Scriptable Setup (`dendro init`)**:
+  - Discovers available models from `<base_url>/models` (surfacing detected context window metadata and actionable `401`/`403` auth errors) and writes validated configuration to `~/.config/dendro/config.json` (or `./.dendro.json` with `--local`, or `--config <path>`) atomically with `0o600` permissions.
+  - Supports `--yes` non-interactive setup (auto-selecting the first discovered model), `--force` overwrite protection, `--json` output (with `api_key` redacted/omitted), and loopback vs. remote API key hygiene (never silently copying `DENDRO_API_KEY` into plaintext JSON for remote hosts).
 - **Default Configuration**:
   - Base URL: `http://localhost:11434/v1`
   - Model: `ggml-org/gpt-oss-20b-GGUF:mxfp4`

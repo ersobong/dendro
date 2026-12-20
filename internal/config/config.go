@@ -121,6 +121,106 @@ func BindFlags(fs *flag.FlagSet, opts *FlagOverrides) {
 	fs.IntVar(&opts.ContextWindow, "context-window", 0, "Maximum context window in tokens (0 = auto-detect)")
 }
 
+// FileConfig represents the JSON configuration file schema for .dendro.json
+// and ~/.config/dendro/config.json.
+type FileConfig struct {
+	BaseURL        string `json:"base_url,omitempty"`
+	Model          string `json:"model,omitempty"`
+	APIKey         string `json:"api_key,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	MaxTurns       int    `json:"max_turns,omitempty"`
+	ContextWindow  int    `json:"context_window,omitempty"`
+	Stream         *bool  `json:"stream,omitempty"`
+}
+
+// DefaultGlobalConfigPath returns the standard per-user global config path
+// (~/.config/dendro/config.json).
+func DefaultGlobalConfigPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve home directory: %w", err)
+	}
+	if strings.TrimSpace(home) == "" {
+		return "", errors.New("home directory is empty")
+	}
+	return filepath.Join(home, ".config", "dendro", "config.json"), nil
+}
+
+// LocalConfigPath returns the project-local config path (.dendro.json) inside dir.
+func LocalConfigPath(dir string) string {
+	return filepath.Join(dir, ".dendro.json")
+}
+
+// WriteFile validates fc and atomically writes it as indented JSON with 0o600
+// file permissions (and 0o700 parent directories) to path.
+func WriteFile(path string, fc FileConfig) error {
+	targetPath := strings.TrimSpace(path)
+	if targetPath == "" {
+		return errors.New("config file path cannot be empty")
+	}
+
+	fc.BaseURL = strings.TrimRight(strings.TrimSpace(fc.BaseURL), "/")
+	if fc.BaseURL == "" {
+		return errors.New("base_url cannot be empty")
+	}
+	fc.Model = strings.TrimSpace(fc.Model)
+	fc.APIKey = strings.TrimSpace(fc.APIKey)
+
+	if fc.TimeoutSeconds < 0 {
+		return fmt.Errorf("invalid timeout_seconds=%d: must be non-negative", fc.TimeoutSeconds)
+	}
+	if fc.MaxTurns < 0 {
+		return fmt.Errorf("invalid max_turns=%d: must be non-negative", fc.MaxTurns)
+	}
+	if fc.ContextWindow < 0 || (fc.ContextWindow > 0 && fc.ContextWindow < MinContextWindow) {
+		return fmt.Errorf("invalid context_window=%d: must be 0 or >= %d", fc.ContextWindow, MinContextWindow)
+	}
+
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("failed to create config directory %s: %w", dir, err)
+	}
+
+	data, err := json.MarshalIndent(fc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal config JSON: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmpFile, err := os.CreateTemp(dir, ".dendro-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary config file in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to set permissions on temporary config file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write temporary config file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to sync temporary config file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary config file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("failed to write config file %s: %w", targetPath, err)
+	}
+	renamed = true
+	return nil
+}
+
 // Load loads configuration using the current working directory.
 func Load(opts FlagOverrides) (Config, error) {
 	wd, err := os.Getwd()
@@ -130,7 +230,9 @@ func Load(opts FlagOverrides) (Config, error) {
 	return LoadFromDir(wd, opts)
 }
 
-func firstNonEmptyEnv(keys ...string) string {
+// FirstNonEmptyEnv returns the first non-empty trimmed environment variable
+// value from keys, or "" if none are set.
+func FirstNonEmptyEnv(keys ...string) string {
 	for _, k := range keys {
 		if val, ok := os.LookupEnv(k); ok {
 			if trimmed := strings.TrimSpace(val); trimmed != "" {
@@ -212,9 +314,9 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	if explicitPath != "" {
 		candidatePaths = []string{explicitPath}
 	} else {
-		candidatePaths = append(candidatePaths, filepath.Join(workDir, ".dendro.json"))
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			candidatePaths = append(candidatePaths, filepath.Join(home, ".config", "dendro", "config.json"))
+		candidatePaths = append(candidatePaths, LocalConfigPath(workDir))
+		if globalPath, err := DefaultGlobalConfigPath(); err == nil {
+			candidatePaths = append(candidatePaths, globalPath)
 		}
 	}
 
@@ -227,16 +329,7 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 			continue
 		}
 
-		type jsonCfg struct {
-			BaseURL        string `json:"base_url"`
-			Model          string `json:"model"`
-			APIKey         string `json:"api_key"`
-			TimeoutSeconds int    `json:"timeout_seconds"`
-			MaxTurns       int    `json:"max_turns"`
-			ContextWindow  int    `json:"context_window"`
-			Stream         *bool  `json:"stream"`
-		}
-		var jc jsonCfg
+		var jc FileConfig
 		if err := json.Unmarshal(data, &jc); err != nil {
 			return Config{}, fmt.Errorf("invalid config file %s: %w", p, err)
 		}
@@ -277,13 +370,13 @@ func LoadFromDir(workDir string, opts FlagOverrides) (Config, error) {
 	}
 
 	// Environment variables (DENDRO_* takes precedence over OPENAI_*).
-	if v := firstNonEmptyEnv("DENDRO_BASE_URL", "OPENAI_BASE_URL"); v != "" {
+	if v := FirstNonEmptyEnv("DENDRO_BASE_URL", "OPENAI_BASE_URL"); v != "" {
 		cfg.BaseURL = v
 	}
-	if v := firstNonEmptyEnv("DENDRO_MODEL", "OPENAI_MODEL"); v != "" {
+	if v := FirstNonEmptyEnv("DENDRO_MODEL", "OPENAI_MODEL"); v != "" {
 		cfg.Model = v
 	}
-	if v := firstNonEmptyEnv("DENDRO_API_KEY", "OPENAI_API_KEY"); v != "" {
+	if v := FirstNonEmptyEnv("DENDRO_API_KEY", "OPENAI_API_KEY"); v != "" {
 		cfg.APIKey = v
 	}
 	if sec, ok, err := parsePositiveIntEnv("DENDRO_TIMEOUT_SECONDS"); err != nil {

@@ -84,6 +84,10 @@ func TestCheckHealth(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error, got nil")
 		}
+		var statusErr *HTTPStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected HTTPStatusError 503, got %v", err)
+		}
 	})
 
 	// 3. Unreachable server
@@ -977,6 +981,151 @@ func TestChatCompletionStream(t *testing.T) {
 		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "invalid SSE tool_call index: -1") {
 			t.Fatalf("expected invalid SSE tool_call index error, got %v", err)
+		}
+	})
+}
+
+func TestListModels(t *testing.T) {
+	t.Run("multiple_models_with_and_without_context", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/models" {
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer list-key" {
+				t.Fatalf("unexpected auth header %q", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"llama3.2:latest","context_length":8192},{"id":"plain-model"},{"id":"granite","meta":{"n_ctx_train":16384}}]}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{APIKey: "list-key"})
+		models, err := c.ListModels(context.Background())
+		if err != nil {
+			t.Fatalf("ListModels failed: %v", err)
+		}
+		if len(models) != 3 {
+			t.Fatalf("expected 3 models, got %+v", models)
+		}
+		if models[0].ID != "llama3.2:latest" || models[0].ContextWindow != 8192 {
+			t.Fatalf("unexpected model 0: %+v", models[0])
+		}
+		if models[1].ID != "plain-model" || models[1].ContextWindow != 0 {
+			t.Fatalf("unexpected model 1: %+v", models[1])
+		}
+		if models[2].ID != "granite" || models[2].ContextWindow != 16384 {
+			t.Fatalf("unexpected model 2: %+v", models[2])
+		}
+	})
+
+	t.Run("empty_list", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[]}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{})
+		models, err := c.ListModels(context.Background())
+		if err != nil {
+			t.Fatalf("ListModels empty failed: %v", err)
+		}
+		if models == nil || len(models) != 0 {
+			t.Fatalf("expected non-nil empty slice, got %#v", models)
+		}
+	})
+
+	t.Run("http_401_unauthorized", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":"invalid api key"}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{APIKey: "bad-key"})
+		_, err := c.ListModels(context.Background())
+		if err == nil {
+			t.Fatal("expected 401 error, got nil")
+		}
+		var statusErr *HTTPStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected HTTPStatusError 401, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected 401 in error string, got %v", err)
+		}
+	})
+
+	t.Run("malformed_json", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{not valid json`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{})
+		if _, err := c.ListModels(context.Background()); err == nil {
+			t.Fatal("expected JSON unmarshal error, got nil")
+		}
+	})
+
+	t.Run("max_response_bytes_cap", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"`)
+			chunk := []byte(strings.Repeat("a", 64*1024))
+			for written := 0; written <= maxResponseBytes; written += len(chunk) {
+				_, _ = w.Write(chunk)
+			}
+			fmt.Fprint(w, `"}]}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{})
+		_, err := c.ListModels(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "exceeds 10 MiB limit") {
+			t.Fatalf("expected 10 MiB limit error, got %v", err)
+		}
+	})
+
+	t.Run("trim_skip_empty_and_deduplicate_preserving_first_nonzero_context", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":""},{"id":"   "},{"id":" m1 "},{"id":"m2","context_length":8192},{"id":"m1","max_model_len":16384},{"id":"m1","context_window":32768},{"id":"m2","context_window":4096}]}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{})
+		models, err := c.ListModels(context.Background())
+		if err != nil {
+			t.Fatalf("ListModels deduplicate failed: %v", err)
+		}
+		if len(models) != 2 {
+			t.Fatalf("expected 2 deduplicated models, got %+v", models)
+		}
+		if models[0].ID != "m1" || models[0].ContextWindow != 16384 {
+			t.Fatalf("expected m1 with first non-zero context 16384, got %+v", models[0])
+		}
+		if models[1].ID != "m2" || models[1].ContextWindow != 8192 {
+			t.Fatalf("expected m2 with first non-zero context 8192, got %+v", models[1])
+		}
+	})
+
+	t.Run("http_403_forbidden", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"error":"forbidden"}`)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv.URL, config.Config{APIKey: "bad-key"})
+		_, err := c.ListModels(context.Background())
+		if err == nil {
+			t.Fatal("expected 403 error, got nil")
+		}
+		var statusErr *HTTPStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected HTTPStatusError 403, got %v", err)
 		}
 	})
 }

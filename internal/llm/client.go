@@ -184,6 +184,26 @@ func parseContextLengthExceededError(statusCode int, body []byte) *ContextLength
 	}
 }
 
+// HTTPStatusError represents a non-2xx HTTP response from the LLM provider.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+// Error implements the error interface.
+func (e *HTTPStatusError) Error() string {
+	if e.Body != "" {
+		return fmt.Sprintf("status %d: %s", e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("status %d", e.StatusCode)
+}
+
+// ModelInfo describes a model returned by an OpenAI-compatible /models endpoint.
+type ModelInfo struct {
+	ID            string `json:"id"`
+	ContextWindow int    `json:"context_window,omitempty"`
+}
+
 // HealthStatus represents LLM health check status.
 type HealthStatus struct {
 	Online                 bool     `json:"online"`
@@ -247,37 +267,27 @@ func modelContextWindow(d modelEntry) int {
 	return 0
 }
 
-// CheckHealth performs a health check against the LLM provider.
-func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
-	status := HealthStatus{BaseURL: c.cfg.BaseURL, ConfiguredModel: c.cfg.Model, Models: []string{}}
+func (c *Client) fetchModels(ctx context.Context) ([]modelEntry, error) {
 	modelsURL := fmt.Sprintf("%s/models", c.cfg.BaseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
-		status.Online = false
-		status.Error = err.Error()
-		return status, err
+		return nil, err
 	}
 	if c.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		status.Online = false
-		status.Error = err.Error()
-		return status, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		status.Online = false
-		status.Error = err.Error()
-		return status, err
+		return nil, err
 	}
 	if len(body) > maxResponseBytes {
-		status.Online = false
-		status.Error = "response body exceeds 10 MiB limit"
-		return status, errors.New(status.Error)
+		return nil, errors.New("response body exceeds 10 MiB limit")
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -285,20 +295,65 @@ func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
 		if len(snippet) > 200 {
 			snippet = snippet[:200] + "..."
 		}
-		status.Online = false
-		status.Error = fmt.Sprintf("status %d: %s", resp.StatusCode, snippet)
-		return status, fmt.Errorf("health check failed: %s", status.Error)
+		return nil, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       snippet,
+		}
 	}
 
 	var m struct {
 		Data []modelEntry `json:"data"`
 	}
 	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	return m.Data, nil
+}
+
+// ListModels queries the OpenAI-compatible /models endpoint and returns discovered models.
+func (c *Client) ListModels(ctx context.Context) ([]ModelInfo, error) {
+	entries, err := c.fetchModels(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list models failed: %w", err)
+	}
+	models := make([]ModelInfo, 0, len(entries))
+	seen := make(map[string]int, len(entries))
+	for _, d := range entries {
+		id := strings.TrimSpace(d.ID)
+		if id == "" {
+			continue
+		}
+		cw := modelContextWindow(d)
+		if idx, ok := seen[id]; ok {
+			if models[idx].ContextWindow == 0 && cw > 0 {
+				models[idx].ContextWindow = cw
+			}
+			continue
+		}
+		seen[id] = len(models)
+		models = append(models, ModelInfo{
+			ID:            id,
+			ContextWindow: cw,
+		})
+	}
+	return models, nil
+}
+
+// CheckHealth performs a health check against the LLM provider.
+func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
+	status := HealthStatus{BaseURL: c.cfg.BaseURL, ConfiguredModel: c.cfg.Model, Models: []string{}}
+	entries, err := c.fetchModels(ctx)
+	if err != nil {
 		status.Online = false
 		status.Error = err.Error()
+		var statusErr *HTTPStatusError
+		if errors.As(err, &statusErr) {
+			return status, fmt.Errorf("health check failed: %w", err)
+		}
 		return status, err
 	}
-	for _, d := range m.Data {
+
+	for _, d := range entries {
 		status.Models = append(status.Models, d.ID)
 		if d.ID == c.cfg.Model {
 			status.ConfiguredModelPresent = true
@@ -308,8 +363,8 @@ func (c *Client) CheckHealth(ctx context.Context) (HealthStatus, error) {
 			}
 		}
 	}
-	if status.ContextWindow == 0 && len(m.Data) == 1 {
-		if cw := modelContextWindow(m.Data[0]); cw >= config.MinContextWindow {
+	if status.ContextWindow == 0 && len(entries) == 1 {
+		if cw := modelContextWindow(entries[0]); cw >= config.MinContextWindow {
 			status.ContextWindow = cw
 			status.ContextSource = "provider_detected"
 		}

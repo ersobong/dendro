@@ -81,8 +81,9 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
 ### 2.4 OpenAI-Compatible Client & Tool-Calling Agent (`internal/llm`, `internal/agent`)
 - **Pure-Go HTTP Client (`internal/llm`)**:
   - Talks directly to `<base_url>/chat/completions`, `<base_url>/models`, `<origin>/props`, and `<origin>/api/show` using standard `net/http`.
+  - Provides `ListModels` (`[]ModelInfo` with optional detected `ContextWindow` and typed `HTTPStatusError` surfacing) alongside `CheckHealth` via a shared `/models` fetch helper.
   - Supports OpenAI tool-calling (`tools`, `tool_calls`, `role: "tool"`), OpenAI-compatible Server-Sent Events (`ChatCompletionStream` parsing `text/event-stream` `delta.content` and incremental `delta.tool_calls` fragments with automatic non-SSE `application/json` fallback and context cancellation), and automatic context-window probing (`DetectContextWindow`).
-  - Supports configurable parameters (resolved from code defaults -> local config file `.dendro.json` -> environment variables -> CLI flags):
+  - Supports configurable parameters (resolved from code defaults -> local/global config file `.dendro.json` / `~/.config/dendro/config.json` managed via `config.FileConfig` & atomic `0o600` `config.WriteFile` -> environment variables -> CLI flags):
     - `BaseURL`: default `http://localhost:11434/v1`
     - `Model`: default `ggml-org/gpt-oss-20b-GGUF:mxfp4`
     - `APIKey`: default `local-key`
@@ -115,7 +116,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  dendro/
  ├── cmd/
  │   └── dendro/
- │       └── main.go              # Entrypoint & CLI subcommand routing (inspect, ask, chat, version)
+ │       └── main.go              # Entrypoint (delegates to internal/cli/cli.go)
  ├── conductor/
  │   ├── product.md               # Product vision & requirements
  │   ├── tech-stack.md            # Technical architecture & stack decisions
@@ -126,17 +127,17 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  │   └── assets/
  │       └── dendro-chat-tui.svg  # Reproducible dark-theme TUI demo visual embedded in README.md
  ├── internal/
- │   ├── config/                  # CLI flags, env vars & ContextBudget policy loader
+ │   ├── config/                  # CLI flags, env vars, FileConfig/WriteFile (0600) & ContextBudget policy loader
  │   ├── evtx/                    # Pure-Go stdlib [MS-EVEN6] .evtx & BinXml parser (corrupt-chunk resilient)
  │   ├── evtxtest/                # Deterministic synthetic .evtx binary fixture builder for tests
  │   ├── parser/                  # Timestamp auto-detector, JSONL, RFC3164/5424, access_log, CSV/TSV & logfmt parsers
  │   ├── schema/                  # Deterministic field profiler & batched LLM semantic field inferrer
  │   ├── store/                   # Streaming log indexer, transparent gzip adapter, byte-offset reader & query/aggregation engine
- │   ├── llm/                     # OpenAI-compatible HTTP client (SSE streaming & context-window auto-detection)
+ │   ├── llm/                     # OpenAI-compatible HTTP client (model discovery, SSE streaming & context-window auto-detection)
  │   ├── agent/                   # Tool-calling investigation loop, compaction, fallback parser & AgentEvent hooks
  │   ├── transcript/              # Thread-safe session recorder & Markdown transcript exporter
  │   ├── tui/                     # Bubble Tea 3-zone chat TUI, live streaming renderer & tabbed Inspector overlay
- │   └── cli/                     # One-shot commands (inspect, ask), 3-layer versioning (VERSION), TTY detection & chat (TUI / --plain REPL)
+ │   └── cli/                     # CLI subcommands (init via init.go, inspect, ask, chat, version), 3-layer versioning (VERSION), TTY detection & chat (TUI / --plain REPL)
  ├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
  ├── CODE_OF_CONDUCT.md           # Contributor Covenant v2.1
  ├── CONTRIBUTING.md              # Contribution guidelines
