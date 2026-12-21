@@ -522,12 +522,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		readBuildInfo = origRead
 	})
 
-	wantEmbedded := strings.TrimSpace(embeddedVersion)
-	if wantEmbedded != "v0.3.0" {
-		t.Fatalf("embeddedVersion = %q, want %q", wantEmbedded, "v0.3.0")
-	}
-
-	// 1. Clean VCS revision + time (no explicit Version, (devel) module version -> embedded fallback)
+	// 1. Clean VCS revision + time (no explicit Version, (devel) module version -> "dev" fallback)
 	Version = ""
 	BuildNumber = "local"
 	Branch = ""
@@ -545,7 +540,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		}, true
 	}
 	meta := CurrentBuildInfo()
-	if meta.Version != wantEmbedded || meta.Commit != "1234567" || meta.BuildDate != "2026-12-03T01:02:03Z" || meta.GoVersion != "go1.25.0" || meta.Branch != "" {
+	if meta.Version != "dev" || meta.Commit != "1234567" || meta.BuildDate != "2026-12-03T01:02:03Z" || meta.GoVersion != "go1.25.0" || meta.Branch != "" {
 		t.Fatalf("clean VCS fallback mismatch: %+v", meta)
 	}
 
@@ -560,8 +555,8 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		}, true
 	}
 	meta = CurrentBuildInfo()
-	if meta.Commit != "fedcba9-dirty" {
-		t.Fatalf("dirty VCS fallback (after) mismatch: got %q, want %q", meta.Commit, "fedcba9-dirty")
+	if meta.Version != "dev" || meta.Commit != "fedcba9-dirty" {
+		t.Fatalf("dirty VCS fallback (after) mismatch: got %+v, want Version=%q Commit=%q", meta, "dev", "fedcba9-dirty")
 	}
 
 	// 2b. Dirty VCS revision (vcs.modified before vcs.revision)
@@ -586,7 +581,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		t.Fatalf("explicit Commit with vcs.modified=true mismatch: got %q, want %q", meta.Commit, "deadbee")
 	}
 
-	// 3. No build info + blank Version/BuildNumber -> Layer 3 embedded VERSION fallback
+	// 3. No build info + blank Version/BuildNumber -> Layer 3 "dev" fallback
 	Version = "   "
 	BuildNumber = ""
 	Branch = "  "
@@ -596,7 +591,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		return nil, false
 	}
 	meta = CurrentBuildInfo()
-	if meta.Version != wantEmbedded || meta.Build != "local" || meta.Branch != "" || meta.Commit != "unknown" || meta.BuildDate != "unknown" {
+	if meta.Version != "dev" || meta.Build != "local" || meta.Branch != "" || meta.Commit != "unknown" || meta.BuildDate != "unknown" {
 		t.Fatalf("missing BuildInfo fallback mismatch: %+v", meta)
 	}
 
@@ -613,7 +608,7 @@ func TestCurrentBuildInfoFallbacks(t *testing.T) {
 		t.Fatalf("Layer 2 info.Main.Version mismatch: got %q, want %q", meta.Version, "v0.3.0")
 	}
 
-	// 5. Layer 1: Explicit ldflags Version overrides info.Main.Version and embedded VERSION
+	// 5. Layer 1: Explicit ldflags Version overrides info.Main.Version and "dev" fallback
 	Version = "v1.4.0-rc.1"
 	Branch = "  main  "
 	meta = CurrentBuildInfo()

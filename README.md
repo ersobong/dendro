@@ -167,7 +167,7 @@ Dendro resolves configuration in the following order (highest precedence last):
   - **Prebuilt Releases**: GitHub Releases provides static binaries for **Linux x64** (`dendro-<version>-linux-amd64`), **Windows 11 x64** (`dendro-<version>-windows-amd64.exe`), **macOS Apple Silicon** (`dendro-<version>-darwin-arm64`), and **macOS Intel** (`dendro-<version>-darwin-amd64`), plus a tracked-only source snapshot (`dendro-<version>-source.tar.gz`) and `SHA256SUMS.txt` for checksum verification (`sha256sum -c --ignore-missing SHA256SUMS.txt` on Linux; `shasum -a 256 -c --ignore-missing SHA256SUMS.txt` on macOS; `Get-FileHash` in PowerShell on Windows). On macOS, unsigned downloads can be cleared for execution with `chmod +x ./dendro-... && xattr -d com.apple.quarantine ./dendro-...`.
   - **Go Install (once public)**: `go install github.com/ersobong/dendro/cmd/dendro@latest` automatically embeds the released module version via `debug.ReadBuildInfo()`.
 - **Checking Version & Build Metadata**: Run `dendro --version`, `dendro version --json` (prints `version`, `build`, optional `branch`, `commit`, `build_date`, and `go_version`), or `/version` inside `dendro chat`.
-- **Versioning Precedence**: `dendro` resolves its version in 3 layers: (1) explicit `-ldflags` (`make build` or CI/Release), (2) Go module version from `debug.ReadBuildInfo().Main.Version` (`go install ...@latest`), and (3) the embedded [`internal/cli/VERSION`](internal/cli/VERSION) file (bare `go build ./cmd/dendro`).
+- **Versioning Precedence**: `dendro` resolves its version in 3 layers: (1) explicit `-ldflags` (`make build` or CI/Release), (2) Go module version from `debug.ReadBuildInfo().Main.Version` (`go install ...@latest`), and (3) `"dev"` + VCS commit SHA for bare `go build ./cmd/dendro`.
 - **Triggering an On-Demand Release (Maintainers)**: Trigger from the GitHub Actions UI (**Actions** → **Release** → **Run workflow** on `main` with `version` and optional `prerelease`), or via the GitHub CLI:
   ```bash
   gh workflow run release.yml --ref main -f version=v0.1.0
@@ -221,7 +221,7 @@ $ make test  # or: go test -v ./...
 # Build the binary with git-describe version & branch metadata stamped via -ldflags
 $ make build
 
-# Or build directly with Go (uses embedded internal/cli/VERSION + VCS commit SHA)
+# Or build directly with Go (uses "dev" + VCS commit SHA)
 $ go build -o bin/dendro ./cmd/dendro
 
 # Quickstart examples against testdata/mixed

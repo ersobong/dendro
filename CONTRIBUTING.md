@@ -20,7 +20,7 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
 
 ## 2. Go Code Formatting, Builds & Quality Standards
 
-- **Module Path & Builds**: The Go module path is `github.com/ersobong/dendro`. Use `make build` to compile `bin/dendro` with `-ldflags` stamping `git describe` version, branch, commit, and build timestamp (bare `go build ./cmd/dendro` falls back to the embedded `internal/cli/VERSION` file and VCS commit SHA).
+- **Module Path & Builds**: The Go module path is `github.com/ersobong/dendro`. Use `make build` to compile `bin/dendro` with `-ldflags` stamping `git describe` version, branch, commit, and build timestamp (bare `go build ./cmd/dendro` falls back to `"dev"` and VCS commit SHA).
 - **Formatting** (the Go equivalent of Python's `black`): Run `make fmt` (`gofmt -s -w .`, standard Go AST formatter with `-s` simplification). Every PR must pass `test -z "$(gofmt -s -l .)"`.
 - **Static analysis**: `make vet` (`go vet ./...`) must pass with zero warnings.
 - **Testing**: Provide table‑driven unit tests (`*_test.go`) for all packages. Run `go test -race ./...` (or `make test` / `go test -v -count=1 ./...` in environments without CGO/gcc). All LLM tests must use deterministic `httptest.Server` mocks so the test suite runs offline in milliseconds.
@@ -70,7 +70,7 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
      - `darwin/arm64` & `darwin/amd64`: builds the macOS Apple Silicon and Intel binaries.
 
 ### Maintainer On‑Demand Release Process (`.github/workflows/release.yml`)
-- **Pre-Release Checklist**: Bump `internal/cli/VERSION` on `main` before cutting a release so bare `go build` from `source.tar.gz` archives reflects the tagged release version.
+- **Single Source of Truth**: Annotated Git tags created by `.github/workflows/release.yml` are the single source of truth for release versions (no manual version file bump required).
 - Trigger: `workflow_dispatch` on the `main` branch.
 - Inputs:
   - `version` (required) – The new tag value, e.g. `v0.1.0`.

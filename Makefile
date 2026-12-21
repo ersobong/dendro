@@ -1,5 +1,5 @@
 MODULE := github.com/ersobong/dendro
-VERSION := $(shell git describe --tags --dirty 2>/dev/null || cat internal/cli/VERSION)
+VERSION := $(shell git describe --tags --dirty 2>/dev/null || echo dev)
 BRANCH := $(shell git symbolic-ref --short HEAD 2>/dev/null || echo "")
 COMMIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)$(shell git status --porcelain 2>/dev/null | grep -q . && echo -dirty)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
