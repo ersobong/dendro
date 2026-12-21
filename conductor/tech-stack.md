@@ -137,7 +137,7 @@ To handle both small files (a few KB) and very large files (multi-GB) without ex
  │   ├── agent/                   # Tool-calling investigation loop, compaction, fallback parser & AgentEvent hooks
  │   ├── transcript/              # Thread-safe session recorder & Markdown transcript exporter
  │   ├── tui/                     # Bubble Tea 3-zone chat TUI, live streaming renderer & tabbed Inspector overlay
- │   └── cli/                     # CLI subcommands (init via init.go, inspect, ask, chat, version), 3-layer versioning (VERSION), TTY detection & chat (TUI / --plain REPL)
+ │   └── cli/                     # CLI subcommands (init via init.go, inspect, ask, chat, version), 3-layer versioning ("dev" fallback), TTY detection & chat (TUI / --plain REPL)
  ├── testdata/                    # Fixtures: syslog, JSONL, mixed multi-file directories
  ├── CODE_OF_CONDUCT.md           # Contributor Covenant v2.1
  ├── CONTRIBUTING.md              # Contribution guidelines

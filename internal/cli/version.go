@@ -1,15 +1,11 @@
 package cli
 
 import (
-	_ "embed"
 	"fmt"
 	"runtime"
 	"runtime/debug"
 	"strings"
 )
-
-//go:embed VERSION
-var embeddedVersion string
 
 var (
 	Version     = ""
@@ -77,10 +73,7 @@ func CurrentBuildInfo() BuildMetadata {
 	}
 
 	if v == "" {
-		v = strings.TrimSpace(embeddedVersion)
-	}
-	if v == "" {
-		v = "unknown"
+		v = "dev"
 	}
 	if c == "" {
 		c = "unknown"
