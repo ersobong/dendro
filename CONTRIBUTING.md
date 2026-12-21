@@ -20,7 +20,7 @@ The `conductor/` directory is the version‑controlled Single Source of Truth fo
 
 ## 2. Go Code Formatting, Builds & Quality Standards
 
-- **Module Path & Builds**: The Go module path is `github.com/ersobong/dendro`. Use `make build` to compile `bin/dendro` with `-ldflags` stamping `git describe` version, branch, commit, and build timestamp (bare `go build ./cmd/dendro` falls back to `"dev"` and VCS commit SHA).
+- **Module Path & Builds**: The Go module path is `github.com/ersobong/dendro`. Use `make build` to compile `bin/dendro` with `-ldflags` stamping `git describe` version, branch, commit, and build timestamp (on Go 1.24+, bare `go build ./cmd/dendro` inside a Git checkout stamps a VCS module version via `debug.ReadBuildInfo().Main.Version`, falling back to `"dev"` when VCS metadata is unavailable such as with `-buildvcs=false` or a `source.tar.gz` archive without `.git`).
 - **Formatting** (the Go equivalent of Python's `black`): Run `make fmt` (`gofmt -s -w .`, standard Go AST formatter with `-s` simplification). Every PR must pass `test -z "$(gofmt -s -l .)"`.
 - **Static analysis**: `make vet` (`go vet ./...`) must pass with zero warnings.
 - **Testing**: Provide table‑driven unit tests (`*_test.go`) for all packages. Run `go test -race ./...` (or `make test` / `go test -v -count=1 ./...` in environments without CGO/gcc). All LLM tests must use deterministic `httptest.Server` mocks so the test suite runs offline in milliseconds.
